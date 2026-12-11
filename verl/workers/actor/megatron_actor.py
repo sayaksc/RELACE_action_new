@@ -176,6 +176,8 @@ class MegatronPPOActor(BasePPOActor):
             max_token_len = max_token_len * self.config.megatron.context_parallel_size
 
         def compute_logprobs_fn(output, data, use_dynamic_bsz=False, indices=None):
+            if "probe_logits" in output:
+                return {"log_probs": output["probe_logits"][:, -1].contiguous()}
             response = data["responses"]
             response_length = response.size(1)
             log_probs = output["log_probs"][:, -response_length - 1 : -1].contiguous()
@@ -186,12 +188,13 @@ class MegatronPPOActor(BasePPOActor):
         recompute_old_log_prob = self.config.get("recompute_old_log_prob", True)
 
         entropys = torch.Tensor()
-        if recompute_old_log_prob:
-            select_keys = ["responses", "input_ids", "attention_mask", "position_ids"]
+        if recompute_old_log_prob or data.meta_info.get("relace_probe"):
+            label_key = "probe_label_ids" if "probe_label_ids" in data.batch else "responses"
+            select_keys = [label_key, "input_ids", "attention_mask", "position_ids"]
             batch = data.select(batch_keys=select_keys).batch
             input_ids = batch["input_ids"]
             batch_size = input_ids.size(0)
-            response = batch["responses"]
+            response = batch[label_key]
             response_length = response.size(1)
             with torch.no_grad():
                 output = self.forward_backward_batch(data, forward_only=True, post_process_fn=compute_logprobs_fn, calculate_entropy=calculate_entropy, use_dynamic_bsz=use_dynamic_bsz, micro_batch_size=micro_batch_size, max_token_len=max_token_len)
@@ -314,7 +317,7 @@ class MegatronPPOActor(BasePPOActor):
         def loss_func(output, data, meta_info):
             # For memory efficiency
             # We move calculation of entropy to compute_log_probs, forward_only == True
-            device = output["log_probs"].device
+            device = data["input_ids"].device
             metrics = {}
             if forward_only:
                 if post_process_fn is None:
@@ -396,6 +399,34 @@ class MegatronPPOActor(BasePPOActor):
             input_ids = batch["input_ids"]
             attention_mask = batch["attention_mask"]
             position_ids = batch["position_ids"]
+
+            if "probe_label_ids" in batch:
+                from verl.models.mcore import get_mcore_forward_fn
+
+                labels = batch["probe_label_ids"]
+                # Carry row numbers through sequence/context-parallel packing.
+                boundary = torch.zeros_like(input_ids)
+                boundary[:, -1] = torch.arange(1, len(labels) + 1, device=input_ids.device)
+
+                def probe_logits(logits, boundary):
+                    ends = boundary[0].nonzero(as_tuple=True)[0]
+                    rows = boundary[0, ends] - 1
+                    shard_size = logits.size(-1)
+                    local_ids = labels[rows] - mpu.get_tensor_model_parallel_rank() * shard_size
+                    local = (local_ids >= 0) & (local_ids < shard_size)
+                    scores = logits[0, ends[:, None], local_ids.clamp(0, shard_size - 1)].float()
+                    scores.masked_fill_(~local, 0)
+                    if mpu.get_tensor_model_parallel_world_size() > 1:
+                        torch.distributed.all_reduce(scores, group=mpu.get_tensor_model_parallel_group())
+                    packed = scores.new_zeros((*boundary.shape, labels.size(1)))
+                    packed[0, ends] = scores
+                    return {"probe_logits": packed}
+
+                output = get_mcore_forward_fn(self.hf_config)(
+                    model, input_ids, attention_mask, position_ids, sequence_parallel=self.tf_config.sequence_parallel,
+                    logits_processor=probe_logits, logits_processor_args={"boundary": boundary},
+                )
+                return output, partial(loss_func, data=batch, meta_info=None)
 
             responses = batch["responses"]
             response_length = responses.size(1)

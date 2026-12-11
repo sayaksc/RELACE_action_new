@@ -118,6 +118,13 @@ class WebAgentTextEnv(gym.Env):
         elif (action_name == 'click' and 
               action_arg in self.text_to_clickable.keys() and 
               action_arg != 'search'):
+            # Capture the menu at the same state and under the same parser as the click.
+            commands = []
+            for target in self.text_to_clickable:
+                command = f'click[{target}]'
+                if target != 'search' and target == target.lower() and parse_action(command) == ('click', target):
+                    commands.append(command)
+            info = {'probe_menu': {'candidates': commands, 'executed': f'click[{action_arg}]'}}
             status = self.browser.click(action_arg, self.text_to_clickable)
         else:
             status = dict(reward=0, done=False)

@@ -186,6 +186,9 @@ class TrajectoryCollector:
 
         if self.config.algorithm.adv_estimator == "relace":
             row_dict['prompt_text'] = raw_prompt
+            if 'probe_history' in obs:
+                row_dict['probe_history'] = obs['probe_history'][item]
+                row_dict['probe_task'] = obs['task'][item]
             if hindsight_input is not None:
                 row_dict.update({
                     'hindsight_step_count': str(hindsight_input["step_count"]),
@@ -400,6 +403,11 @@ class TrajectoryCollector:
             batch.non_tensor_batch['text_actions'] = np.array(text_actions, dtype=object)
             
             next_obs, rewards, dones, infos = envs.step(text_actions)
+            if self.config.algorithm.adv_estimator == "relace":
+                batch.non_tensor_batch['probe_menu'] = np.array(
+                    [info.get('probe_menu') if info.get('is_action_valid') else None for info in infos],
+                    dtype=object,
+                )
 
             # 'next_obs' is the successor *state*, in the same anchor space as
             # 'anchor_obs' -- it is only consumed by the graph-based estimators

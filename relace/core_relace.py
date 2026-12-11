@@ -26,8 +26,8 @@ Core functions for RELACE.
 RELACE keeps the GiGPO batch protocol: each row is one environment step/action,
 and row-level advantages are broadcast onto response-token positions with the
 existing response mask. The macro term is the same GRPO/GiGPO episode-level
-normalization used in this repo; the micro term uses hindsight log-probs over
-the same action tokens.
+normalization used in this repo. The micro term compares the original and
+hindsight likelihood scores for the executed action.
 """
 
 
@@ -297,9 +297,8 @@ def compute_relace_advantage(
     Compute RELACE token-level advantages.
 
     Args follow the GiGPO row protocol. `timestep` is one-based (`t=1..T`).
-    `hindsight_log_probs` must be aligned to `response_mask` and contains the
-    actor log-probabilities of the original action tokens under the
-    final-state-augmented prompt.
+    The two likelihood inputs accept either sampled-token log probabilities
+    aligned to `response_mask` or one already sharpened probability per row.
     """
     if mode == "mean_std_norm":
         remove_std = False

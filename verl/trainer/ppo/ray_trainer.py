@@ -66,7 +66,7 @@ import verl.utils.torch_functional as verl_F
 from verl.utils.tracking import ValidationGenerationsLogger
 from verl.workers.rollout.async_server import AsyncLLMServerManager
 from gigpo import core_gigpo
-from relace import core_relace
+from relace import action_probes, core_relace
 from agent_system.multi_turn_rollout import TrajectoryCollector, adjust_batch
 
 
@@ -383,15 +383,19 @@ def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_re
         data.batch['advantages'] = advantages
         data.batch['returns'] = returns
     elif adv_estimator == AdvantageEstimator.RELACE:
-        if 'hindsight_log_probs' not in data.batch.keys():
-            raise KeyError("RELACE requires batch['hindsight_log_probs'] from the hindsight teacher-forced pass.")
         if 'old_log_probs' not in data.batch.keys():
             raise KeyError("RELACE requires batch['old_log_probs'] (log pi(a|X_t)) from the policy log-prob pass.")
+        if 'relace_original_probability' in data.batch:
+            original = data.batch['relace_original_probability']
+            hindsight = data.batch['relace_hindsight_probability']
+        else:
+            original = data.batch['old_log_probs']
+            hindsight = data.batch['hindsight_log_probs']
         advantages, returns, relace_metrics = core_relace.compute_relace_advantage(
             token_level_rewards=data.batch['token_level_rewards'],
             response_mask=data.batch['response_mask'],
-            hindsight_log_probs=data.batch['hindsight_log_probs'],
-            action_log_probs=data.batch['old_log_probs'],
+            hindsight_log_probs=hindsight,
+            action_log_probs=original,
             anchor_obs=data.non_tensor_batch['anchor_obs'],
             index=data.non_tensor_batch['uid'],
             traj_index=data.non_tensor_batch['traj_uid'],
@@ -1209,7 +1213,7 @@ class RayPPOTrainer:
             
             # 3. Create the new hindsight instruction
             # We explicitly tell the LLM that its job is state-matching, not standard shopping.
-            hindsight_instruction = f"Navigate the website to reach the following exact target page state:\n[Target Page]: {final_obs}"
+            hindsight_instruction = action_probes.GOALS["webshop"] + final_obs
             
             # Clean the string so regex doesn't choke on special characters
             safe_instruction = hindsight_instruction.replace('\\', '\\\\')
@@ -1232,7 +1236,7 @@ class RayPPOTrainer:
             
             # 3. Create the new hindsight instruction
             # We explicitly tell the LLM that its job is state-matching, not standard shopping.
-            hindsight_instruction = f"Navigate the environment to reach the following exact observation:\n[Observation]: {final_obs}"
+            hindsight_instruction = action_probes.GOALS["alfworld"] + final_obs
             
             # Clean the string so regex doesn't choke on special characters
             safe_instruction = hindsight_instruction.replace('\\', '\\\\')
@@ -1326,6 +1330,48 @@ class RayPPOTrainer:
             },
             meta_info=dict(batch.meta_info),
         )
+
+    def _relace_actor_scores(self, inputs, key):
+        padded, pad_size = pad_dataproto_to_divisor(inputs, self.actor_rollout_wg.world_size)
+        output = self.actor_rollout_wg.compute_log_prob(padded)
+        return unpad_dataproto(output, pad_size=pad_size).batch[key]
+
+    def _score_relace_actions(self, batch):
+        cfg = self._hindsight_config()
+        temp = cfg.get("temp", 1.0)
+        if temp <= 0:
+            raise ValueError(f"relace.temp must be positive, got {temp}")
+        rollout = self.config.actor_rollout_ref.rollout
+        chunk_size = self.actor_rollout_wg.world_size * (rollout.log_prob_micro_batch_size_per_gpu or 1)
+
+        def dispatch(tensors):
+            inputs = DataProto.from_dict(tensors=tensors, meta_info={"relace_probe": True})
+            return self._relace_actor_scores(inputs, "probe_scores")
+
+        def score(requests, single_token):
+            return torch.cat([
+                action_probes.score_requests(requests[i:i + chunk_size], single_token, self.tokenizer.pad_token_id, dispatch)
+                for i in range(0, len(requests), chunk_size)
+            ])
+
+        probabilities = torch.full((len(batch), 2), torch.nan)
+        if batch.batch["position_ids"].dim() == 2:
+            action_probes.probe_probabilities(
+                batch.non_tensor_batch, probabilities, self.tokenizer, cfg.get("hindsight_template", "webshop_result"),
+                self.config.data.max_prompt_length, self.config.data.max_response_length,
+                self.config.data.get("apply_chat_template_kwargs", {}), score,
+            )
+        fallback = (~probabilities.isfinite().all(dim=1)).nonzero(as_tuple=True)[0]
+        probabilities = probabilities.pow(1 / temp)
+        if len(fallback):
+            rows = batch[fallback]
+            hindsight = self._relace_actor_scores(self._build_relace_hindsight_batch(rows), "old_log_probs")
+            for side, log_probs in enumerate((rows.batch["old_log_probs"], hindsight)):
+                probabilities[fallback, side] = core_relace._compute_hindsight_probability(
+                    log_probs, rows.batch["response_mask"], temp=temp
+                ).to(probabilities)
+        batch.batch["relace_original_probability"] = probabilities[:, 0]
+        batch.batch["relace_hindsight_probability"] = probabilities[:, 1]
 
     def fit(self):
         """
@@ -1484,11 +1530,7 @@ class RayPPOTrainer:
                                 batch = batch.union(old_log_prob)
 
                         with _timer("hindsight_log_prob", timing_raw):
-                            hindsight_batch = self._build_relace_hindsight_batch(batch)
-                            hindsight_batch, pad_size = pad_dataproto_to_divisor(hindsight_batch, self.actor_rollout_wg.world_size)
-                            hindsight_log_prob = self.actor_rollout_wg.compute_log_prob(hindsight_batch)
-                            hindsight_log_prob = unpad_dataproto(hindsight_log_prob, pad_size=pad_size)
-                            batch.batch["hindsight_log_probs"] = hindsight_log_prob.batch["old_log_probs"]
+                            self._score_relace_actions(batch)
                         metrics["relace/hindsight_log_prob_seconds"] = timing_raw.get("hindsight_log_prob", 0.0)
 
                     with _timer("adv", timing_raw):

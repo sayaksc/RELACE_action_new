@@ -62,3 +62,15 @@ def test_retrospective_weights_are_clipped_and_finite(batch, smooth):
 def test_invalid_clip_interval_is_rejected(batch):
     with pytest.raises(ValueError, match='clip_min'):
         compute_relace_advantage(**batch, clip_min=2, clip_max=1)
+
+
+def test_scalar_scores_reproduce_token_based_advantages(batch):
+    settings = dict(temp=.7, smooth=True, alpha=.5, success_mask=np.array([0, 0, 1, 1]))
+    expected = compute_relace_advantage(**batch, **settings)
+    mask = batch["response_mask"]
+    for name in ("action_log_probs", "hindsight_log_probs"):
+        batch[name] = ((batch[name] * mask).sum(-1) / (.7 * mask.sum(-1))).exp()
+    actual = compute_relace_advantage(**batch, **settings)
+    for i in (0, 1):
+        assert torch.equal(actual[i], expected[i])
+    assert actual[2] == expected[2]

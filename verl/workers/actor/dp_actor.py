@@ -36,7 +36,7 @@ from verl.utils.fsdp_utils import FSDPModule, fsdp2_clip_grad_norm_
 from verl.utils.py_functional import append_to_dict
 from verl.utils.seqlen_balancing import get_reverse_idx, rearrange_micro_batches
 from verl.utils.torch_functional import logprobs_from_logits
-from verl.utils.ulysses import gather_outpus_and_unpad, ulysses_pad_and_slice_inputs, ulysses_pad
+from verl.utils.ulysses import gather_outpus_and_unpad, get_ulysses_sequence_parallel_group, ulysses_pad_and_slice_inputs, ulysses_pad
 from verl.workers.actor import BasePPOActor
 
 if is_cuda_available:
@@ -79,7 +79,8 @@ class DataParallelPPOActor(BasePPOActor):
             entropy: # (bs, response_len)
             log_probs: # (bs, response_len)
         """
-        response_length = micro_batch["responses"].size(-1)
+        probe_labels = micro_batch.get("probe_label_ids")
+        response_length = micro_batch["responses"].size(-1) if probe_labels is None else 0
         multi_modal_inputs = {}
         if "multi_modal_inputs" in micro_batch:
             for key in micro_batch["multi_modal_inputs"][0].keys():
@@ -145,6 +146,21 @@ class DataParallelPPOActor(BasePPOActor):
                     use_cache=False,
                     **extra_args,
                 )  # prevent model thinks we are generating
+
+                if probe_labels is not None:
+                    if getattr(output, "logits", None) is None:  # Some fused LM heads expose only sampled-token scores.
+                        return None, torch.full_like(probe_labels, torch.nan, dtype=torch.float)
+                    logits = output.logits.squeeze(0)
+                    ends = attention_mask.sum(dim=1).cumsum(0) - 1
+                    if self.use_ulysses_sp:
+                        group = get_ulysses_sequence_parallel_group()
+                        ends -= torch.distributed.get_rank(group) * logits.size(0)
+                    local = (ends >= 0) & (ends < logits.size(0))
+                    scores = logits[ends.clamp(0, logits.size(0) - 1)[:, None], probe_labels.clamp_min(0)].float()
+                    if self.use_ulysses_sp:
+                        scores.masked_fill_(~local[:, None], 0)
+                        torch.distributed.all_reduce(scores, group=group)
+                    return None, scores
 
                 if self.use_fused_kernels:
                     log_probs = output.log_probs.squeeze(0)  # (total_nnz,)
@@ -216,6 +232,11 @@ class DataParallelPPOActor(BasePPOActor):
                     **extra_args,
                 )  # prevent model thinks we are generating
 
+                if probe_labels is not None:
+                    if getattr(output, "logits", None) is None:
+                        return None, torch.full_like(probe_labels, torch.nan, dtype=torch.float)
+                    return None, output.logits[:, -1].gather(1, probe_labels.clamp_min(0)).float()
+
                 if self.use_fused_kernels:
                     log_probs = output.log_probs[:, -response_length - 1 : -1]
                     entropy = output.entropy[:, -response_length - 1 : -1]  # (bsz, response_length)
@@ -275,7 +296,8 @@ class DataParallelPPOActor(BasePPOActor):
         temperature = data.meta_info["temperature"]  # temperature must be in the data.meta_info to avoid silent error
         use_dynamic_bsz = data.meta_info["use_dynamic_bsz"]
 
-        select_keys = ["responses", "input_ids", "attention_mask", "position_ids"]
+        label_key = "probe_label_ids" if "probe_label_ids" in data.batch else "responses"
+        select_keys = [label_key, "input_ids", "attention_mask", "position_ids"]
         batch = data.select(batch_keys=select_keys).batch
         has_multi_modal_inputs = "multi_modal_inputs" in data.non_tensor_batch.keys()
 

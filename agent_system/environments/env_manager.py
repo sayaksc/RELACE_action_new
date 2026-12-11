@@ -59,10 +59,13 @@ class AlfWorldEnvironmentManager(EnvironmentManagerBase):
         self.extract_task(text_obs)
 
         full_text_obs = self.build_text_obs(text_obs, self.envs.get_admissible_commands, init=True)
-        return {'text': full_text_obs, 'image': image_obs, 'anchor': text_obs}, infos
+        return {'text': full_text_obs, 'image': image_obs, 'anchor': text_obs,
+                'task': self.tasks, 'probe_history': self.probe_history}, infos
     
     def step(self, text_actions: List[str]):
         actions, valids = self.projection_f(text_actions, self.envs.get_admissible_commands)
+        # The vector environment replaces its command lists during step().
+        menus = [tuple(cmd.strip().lower() for cmd in commands) for commands in self.envs.get_admissible_commands]
         text_obs, image_obs, rewards, dones, infos = self.envs.step(actions)
         self.memory.store({'text_obs': self.pre_text_obs, 'action': actions})
         self.pre_text_obs = text_obs
@@ -74,8 +77,10 @@ class AlfWorldEnvironmentManager(EnvironmentManagerBase):
         # add action_valid to infos
         for i, info in enumerate(infos):
             info['is_action_valid'] = to_numpy(valids[i])
+            info['probe_menu'] = {'candidates': menus[i], 'executed': actions[i]}
 
-        next_observations = {'text': full_text_obs, 'image': image_obs, 'anchor': text_obs}
+        next_observations = {'text': full_text_obs, 'image': image_obs, 'anchor': text_obs,
+                             'task': self.tasks, 'probe_history': self.probe_history}
         rewards = to_numpy(rewards)
         dones = to_numpy(dones)
 
@@ -102,6 +107,7 @@ class AlfWorldEnvironmentManager(EnvironmentManagerBase):
                     obs_key="text_obs",
                     action_key="action")
             
+        self.probe_history = [""] * len(text_obs) if init or self.config.env.history_length <= 0 else memory_contexts
         for i in range(len(text_obs)):
             # exclude 'help' in admissible_actions[i]
             reformatted_admissible_actions = "\n ".join(f"'{s}'" for s in admissible_actions[i] if s != 'help')
@@ -175,6 +181,7 @@ class WebshopEnvironmentManager(EnvironmentManagerBase):
                         'image': None,
                         'anchor': obs.copy(),
                         'hindsight_inputs': self.hindsight_inputs,
+                        'probe_history': self.probe_history,
                         'task': self.tasks,
                         }
         self.pre_text_obs = obs
@@ -196,6 +203,7 @@ class WebshopEnvironmentManager(EnvironmentManagerBase):
             'image': None,
             'anchor': next_obs.copy(),
             'hindsight_inputs': self.hindsight_inputs,
+            'probe_history': self.probe_history,
             'task': self.tasks,
         }
         # add action_valid to infos
@@ -251,6 +259,7 @@ class WebshopEnvironmentManager(EnvironmentManagerBase):
         """
         postprocess_text_obs = []
         self.hindsight_inputs = []
+        self.probe_history = [""] * len(text_obs)
         if not init and self.config.env.history_length > 0:
             memory_contexts, valid_lens = self.memory.fetch(
                     self.config.env.history_length,
@@ -293,6 +302,8 @@ class WebshopEnvironmentManager(EnvironmentManagerBase):
                         current_observation=text_obs[i],
                         available_actions=reformatted_available_actions
                     )
+                else:
+                    self.probe_history[i] = action_history
 
             self.hindsight_inputs.append({
                 "step_count": step_count,

@@ -502,10 +502,20 @@ class ActorRolloutRefWorker(MegatronWorker):
         data.meta_info["micro_batch_size"] = self.config.rollout.log_prob_micro_batch_size_per_gpu
         data.meta_info["max_token_len"] = self.config.rollout.log_prob_max_token_len_per_gpu
         data.meta_info["use_dynamic_bsz"] = self.config.rollout.log_prob_use_dynamic_bsz
-        data.meta_info["temperature"] = self.config.rollout.temperature
+        probe = data.meta_info.get("relace_probe", False)
+        data.meta_info["temperature"] = 1.0 if probe else self.config.rollout.temperature
         data = data.to(torch.cuda.current_device())
-        output, entropys = self.actor.compute_log_prob(data=data, calculate_entropy=True)
-        output = DataProto.from_dict(tensors={"old_log_probs": output, "entropys": entropys}, meta_info={"temperature": self.config.rollout.temperature})
+        training_modes = [module.training for module in self.actor_module] if probe else []
+        try:
+            if probe:
+                for module in self.actor_module:
+                    module.eval()
+            output, entropys = self.actor.compute_log_prob(data=data, calculate_entropy=not probe)
+        finally:
+            for module, training in zip(self.actor_module, training_modes):
+                module.train(training)
+        tensors = {"probe_scores": output} if probe else {"old_log_probs": output, "entropys": entropys}
+        output = DataProto.from_dict(tensors=tensors, meta_info={"temperature": data.meta_info["temperature"]})
         output = output.to("cpu")
         # clear kv cache
         if self._is_offload_param:
