@@ -350,7 +350,8 @@ def compute_relace_advantage(
     # rho = torch.clamp(pi_hind / (pi_act + epsilon), min=clip_min, max=clip_max)
     # Averaged rho over trajectory
 
-    pi_act = (pi_hind) / (pi_act+epsilon)
+    # pi_act = (pi_hind) / (pi_act+epsilon)
+    pi_act = (pi_hind) / (pi_act)
     # pi_act = torch.clamp(pi_act, min=clip_min, max=clip_max)
     pi_hca = torch.empty_like(pi_act)
 
