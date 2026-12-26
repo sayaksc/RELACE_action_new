@@ -279,8 +279,9 @@ trainer:
   total_training_steps: null
   project_name: relace
   experiment_name: relace
-  logger: [ 'console' ]
+  logger: [ 'console', 'wandb' ]
   log_val_generations: 0
+  val_reward_num_examine: 1 # validation examples printed by the reward manager
   rollout_data_dir: null # if set, save per-step rollout JSONL and full DataProto (*.dataproto.pkl) here
   validation_data_dir: null # directory for logging the validation data, no dump if null
   failure_file_dir: null # if set, append failed validation tasks to failures_${actor_rollout_ref.model.path basename}.txt

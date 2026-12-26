@@ -20,6 +20,7 @@ from typing import List, Tuple, Dict
 import math
 from PIL import Image
 from verl import DataProto
+from verl.protocol import pad_dataproto_to_divisor
 
 def to_list_of_dict(batch: DataProto) -> list[dict]:
     tensors = batch.batch
@@ -120,6 +121,9 @@ def adjust_batch(config, data: DataProto, mode="copy") -> DataProto:
         del data
     elif mode == "copy":
         to_add = size_divisor - remainder
+        if to_add > bs:
+            # Short rollouts can require more than one full copy of the batch.
+            return pad_dataproto_to_divisor(data, size_divisor)[0]
         dup_indices = np.random.choice(bs, to_add, replace=False)
         dup_proto = data.select_idxs(dup_indices)
 

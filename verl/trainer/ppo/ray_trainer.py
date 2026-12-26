@@ -104,6 +104,7 @@ class AdvantageEstimator(str, Enum):
     GRPO_PASSK = "grpo_passk"
     GiGPO = 'gigpo'
     RELACE = 'relace'
+    RELACE_OLD = 'relace_old'
 
 
 @dataclass
@@ -382,13 +383,15 @@ def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_re
             )
         data.batch['advantages'] = advantages
         data.batch['returns'] = returns
-    elif adv_estimator == AdvantageEstimator.RELACE:
+    elif adv_estimator in (AdvantageEstimator.RELACE, AdvantageEstimator.RELACE_OLD):
         if 'old_log_probs' not in data.batch.keys():
             raise KeyError("RELACE requires batch['old_log_probs'] (log pi(a|X_t)) from the policy log-prob pass.")
-        if 'relace_original_probability' in data.batch:
+        if adv_estimator == AdvantageEstimator.RELACE and 'relace_original_probability' in data.batch:
             original = data.batch['relace_original_probability']
             hindsight = data.batch['relace_hindsight_probability']
         else:
+            if 'hindsight_log_probs' not in data.batch:
+                raise KeyError("RELACE requires batch['hindsight_log_probs'] from the hindsight teacher-forced pass.")
             original = data.batch['old_log_probs']
             hindsight = data.batch['hindsight_log_probs']
         advantages, returns, relace_metrics = core_relace.compute_relace_advantage(
@@ -415,6 +418,7 @@ def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_re
             smooth=kwargs.get('relace_smooth', False),
             alpha=kwargs.get('relace_alpha', 1.0),
             no_harm=kwargs.get('relace_no_harm', True),
+            legacy_ratio=adv_estimator == AdvantageEstimator.RELACE_OLD,
             )
         data.batch['advantages'] = advantages
         data.batch['returns'] = returns
@@ -517,6 +521,7 @@ class RayPPOTrainer:
             AdvantageEstimator.REINFORCE_PLUS_PLUS_BASELINE,
             AdvantageEstimator.GiGPO,
             AdvantageEstimator.RELACE,
+            AdvantageEstimator.RELACE_OLD,
         ]:
             self.use_critic = False
         else:
@@ -1337,6 +1342,12 @@ class RayPPOTrainer:
         return unpad_dataproto(output, pad_size=pad_size).batch[key]
 
     def _score_relace_actions(self, batch):
+        if self.config.algorithm.get("adv_estimator") == AdvantageEstimator.RELACE_OLD:
+            # Score the entire sampled response under the relabeled prompt for every row.
+            hindsight = self._build_relace_hindsight_batch(batch)
+            batch.batch["hindsight_log_probs"] = self._relace_actor_scores(hindsight, "old_log_probs")
+            return
+
         cfg = self._hindsight_config()
         temp = cfg.get("temp", 1.0)
         if temp <= 0:
@@ -1515,7 +1526,7 @@ class RayPPOTrainer:
                             values = self.critic_wg.compute_values(batch)
                             batch = batch.union(values)
 
-                    if self.config.algorithm.adv_estimator == AdvantageEstimator.RELACE:
+                    if self.config.algorithm.adv_estimator in (AdvantageEstimator.RELACE, AdvantageEstimator.RELACE_OLD):
                         with _timer("old_log_prob", timing_raw):
                             if "old_log_probs" not in batch.batch.keys():
                                 padded_batch, pad_size = pad_dataproto_to_divisor(batch, self.actor_rollout_wg.world_size)

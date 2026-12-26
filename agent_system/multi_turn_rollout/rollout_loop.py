@@ -184,9 +184,10 @@ class TrajectoryCollector:
             'data_source': data_source
         })
 
-        if self.config.algorithm.adv_estimator == "relace":
+        estimator = self.config.algorithm.adv_estimator
+        if estimator in ("relace", "relace_old"):
             row_dict['prompt_text'] = raw_prompt
-            if 'probe_history' in obs:
+            if estimator == "relace" and 'probe_history' in obs:
                 row_dict['probe_history'] = obs['probe_history'][item]
                 row_dict['probe_task'] = obs['task'][item]
             if hindsight_input is not None:

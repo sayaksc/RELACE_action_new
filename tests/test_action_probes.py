@@ -209,3 +209,57 @@ def test_trainer_keeps_row_alignment_and_pairs_fallback():
     torch.testing.assert_close(h[bad], old[bad, 0].exp())
     assert torch.equal(batch.batch["old_log_probs"], old)
     assert (batch.batch["responses"] == 1).all()
+
+
+def test_relace_old_scores_every_response_and_uses_original_ratio(monkeypatch):
+    pytest.importorskip("ray")
+    from omegaconf import OmegaConf
+    from verl import DataProto
+    from verl.trainer.ppo.ray_trainer import RayPPOTrainer, compute_advantage
+
+    class TextTokenizer(Tokenizer):
+        def __call__(self, prompt, **kwargs):
+            ids = torch.tensor([self.encode(prompt)])
+            return {"input_ids": ids, "attention_mask": torch.ones_like(ids)}
+
+    # Equal original and hindsight scores expose the legacy epsilon at low probability.
+    old = torch.tensor([[-15., -17.], [-1., 0.]] * 2)
+    responses = torch.tensor([[1, 2], [3, 0]] * 2)
+    mask = responses.ne(0).float()
+    batch = DataProto.from_dict(
+        tensors=dict(old_log_probs=old.clone(), responses=responses, response_mask=mask,
+                     position_ids=torch.zeros_like(responses), token_level_rewards=mask),
+        non_tensors=dict(prompt_text=np.array(["Your task is to: shop\n"] * 4),
+                         final_obs=np.array(["done"] * 4), anchor_obs=np.array(["x", "y"] * 2),
+                         uid=np.array(["task"] * 4), traj_uid=np.array(["a", "a", "b", "b"])),
+    )
+    trainer = RayPPOTrainer.__new__(RayPPOTrainer)
+    trainer.tokenizer = TextTokenizer()
+    trainer.config = OmegaConf.create({
+        "algorithm": {"adv_estimator": "relace_old", "relace": {"hindsight_template": "webshop"}},
+        "data": {"max_prompt_length": 128, "truncation": "error"},
+    })
+    monkeypatch.setattr(probes, "probe_probabilities", lambda *args: pytest.fail("unexpected probe"))
+
+    class Worker:
+        world_size = 3
+
+        def compute_log_prob(self, data):
+            assert len(data) == 6
+            assert torch.equal(data.batch["responses"][:4], responses)
+            assert torch.equal(data.batch["attention_mask"][:4, -2:], mask)
+            for ids in data.batch["input_ids"]:
+                assert "[Target Page]: done" in trainer.tokenizer.decode(ids.tolist())
+            return DataProto.from_dict({"old_log_probs": torch.cat([old, old[:2]])})
+
+    trainer.actor_rollout_wg = Worker()
+    trainer._score_relace_actions(batch)
+    assert torch.equal(batch.batch["hindsight_log_probs"], old)
+    assert torch.equal(batch.batch["old_log_probs"], old)
+    assert "relace_original_probability" not in batch.batch
+
+    compute_advantage(batch, "relace_old", relace_clip_min=0., relace_clip_max=2.)
+    p = torch.tensor([-16., -1.]).exp()
+    ratios = p / (p + 1e-6)
+    rho = ratios / (ratios.mean() + 1e-6)
+    assert batch.meta_info["relace_metrics"]["relace/rho_min"] == pytest.approx(rho.min().item())
