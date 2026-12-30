@@ -95,6 +95,22 @@ def test_outcome_template_respects_explicit_names_and_environment():
     assert 'requires the webshop environment' in error.value.stderr
 
 
+def test_webshop_uses_private_vllm_unless_python_is_explicit(tmp_path):
+    python = tmp_path / ".venv/webshop/bin/python"
+    python.parent.mkdir(parents=True)
+    python.touch(mode=0o700)
+    env = dict(os.environ, DRY_RUN="1", PROJECT_DIR=str(tmp_path))
+    env.pop("PYTHON_BIN", None)
+    launch = ["bash", str(ROOT / "examples/relace_trainer/run_webshop.sh")]
+
+    def interpreter():
+        return shlex.split(subprocess.check_output(launch, env=env, text=True))[0]
+
+    assert interpreter() == str(python)
+    env["PYTHON_BIN"] = "/explicit/python"
+    assert interpreter() == "/explicit/python"
+
+
 def test_launch_defaults_to_wandb(monkeypatch):
     monkeypatch.delenv('LOGGER', raising=False)
     monkeypatch.delenv('WANDB_API_KEY', raising=False)
