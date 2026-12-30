@@ -446,6 +446,11 @@ class TrajectoryCollector:
             batch.non_tensor_batch['t'] = np.full(batch_size, _step + 1, dtype=np.int32)
 
             next_obs_texts = next_obs.get('text', None)
+            if (self.config.algorithm.adv_estimator == "relace"
+                    and self.config.algorithm.relace.hindsight_template == "alfworld"):
+                # The rendered ALFWorld prompt repeats the task and recent actions.
+                # Use the game feedback as the target for hindsight scoring.
+                next_obs_texts = next_obs_
             if next_obs_texts is not None:
                 final_state_mask = np.logical_and(active_masks, dones)
                 if _step == self.config.env.max_steps - 1:

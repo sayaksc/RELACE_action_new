@@ -9,6 +9,10 @@ class Tokenizer:
     pad_token_id = eos_token_id = 0
     all_special_ids = [0]
 
+    def __call__(self, prompt, **kwargs):
+        ids = torch.tensor([self.encode(prompt)])
+        return {"input_ids": ids, "attention_mask": torch.ones_like(ids)}
+
     def apply_chat_template(self, messages, *, tokenize, add_generation_prompt):
         assert not tokenize and add_generation_prompt
         return messages[0]["content"] + "\nassistant>"
@@ -58,6 +62,81 @@ def test_alfworld_snapshots_commands_before_step():
         obs["task"][0], "", obs["anchor"][0], infos[0]["probe_menu"]["candidates"], "Holding mug.", "alfworld"
     )
     assert original.count("find mug") == 1 and "find mug" not in hindsight
+
+
+def test_alfworld_hindsight_uses_terminal_observation_for_wins_and_timeouts():
+    pytest.importorskip("tensordict")
+    from omegaconf import OmegaConf
+    from agent_system.environments.env_manager import AlfWorldEnvironmentManager
+    from agent_system.multi_turn_rollout import TrajectoryCollector
+    from verl import DataProto
+
+    class Env:
+        get_admissible_commands = [["look"], ["look"]]
+        turn = 0
+
+        def reset(self):
+            return ["Hall.\nYour task is to: find mug"] * 2, None, [{}, {}]
+
+        def step(self, actions):
+            self.turn += 1
+            obs = ["Found mug." if self.turn == 1 else "Inactive.", f"Hall {self.turn}."]
+            return obs, None, [10, 0], [True, False], [{"won": True}, {"won": False}]
+
+    class Actor:
+        world_size = 1
+
+        def generate_sequences(self, data):
+            data.batch["responses"] = torch.ones(2, 1, dtype=torch.long)
+            return data
+
+    class RolloutTokenizer(Tokenizer):
+        def batch_decode(self, responses, **kwargs):
+            return ["look"] * len(responses)
+
+    config = OmegaConf.create({
+        "env": {"max_steps": 2, "history_length": 2, "rollout": {"n": 2}},
+        "algorithm": {"adv_estimator": "relace", "relace": {"hindsight_template": "alfworld"}},
+        "data": {"max_prompt_length": 2048, "truncation": "error"},
+    })
+    manager = AlfWorldEnvironmentManager(Env(), lambda actions, commands: (actions, [True, True]), config)
+    collector = TrajectoryCollector(config, RolloutTokenizer())
+    batch = DataProto.from_dict(
+        tensors={"input_ids": torch.ones(2, 1)},
+        non_tensors={"raw_prompt": ["", ""], "data_source": ["text", "text"]},
+    )
+    result = collector.vanilla_multi_turn_loop(batch, Actor(), manager)
+    rows = collector.gather_rollout_data(*result).non_tensor_batch
+    assert rows["final_obs"].tolist() == ["Found mug.", "Hall 2.", "Hall 2."]
+    assert "find mug" in rows["prompt_text"][0]
+
+
+def test_alfworld_fallback_relabels_goal_without_leaking_reset_task():
+    pytest.importorskip("ray")
+    from omegaconf import OmegaConf
+    from verl import DataProto
+    from verl.trainer.ppo.ray_trainer import RayPPOTrainer
+
+    trainer = RayPPOTrainer.__new__(RayPPOTrainer)
+    trainer.tokenizer = Tokenizer()
+    trainer.config = OmegaConf.create({
+        "algorithm": {"relace": {"hindsight_template": "alfworld"}},
+        "data": {"max_prompt_length": 512, "truncation": "error"},
+    })
+    task = "Your task is to: find mug"
+    prompt = f"{task}\n[Observation 1: 'Hall.\n{task}', Action 1: 'look']\nKitchen."
+    batch = DataProto.from_dict(
+        tensors={"position_ids": torch.zeros(1, 1), "responses": torch.ones(1, 1, dtype=torch.long),
+                 "response_mask": torch.ones(1, 1)},
+        non_tensors={"prompt_text": [prompt], "probe_task": ["find mug"], "final_obs": ["Holding mug."]},
+    )
+    result = trainer._build_relace_hindsight_batch(batch)
+    ids = result.batch["input_ids"][0, :-1]
+    hindsight = trainer.tokenizer.decode(ids[ids != 0].tolist())
+    assert "find mug" not in hindsight
+    assert hindsight.count(probes.GOALS["alfworld"] + "Holding mug.") == 1
+    assert "Action 1: 'look']\nKitchen." in hindsight
+    assert batch.non_tensor_batch["prompt_text"][0] == prompt
 
 
 def test_actor_gathers_all_choices_at_last_prompt_position_in_one_pass():
@@ -217,11 +296,6 @@ def test_relace_old_scores_every_response_and_uses_original_ratio(monkeypatch):
     from verl import DataProto
     from verl.trainer.ppo.ray_trainer import RayPPOTrainer, compute_advantage
 
-    class TextTokenizer(Tokenizer):
-        def __call__(self, prompt, **kwargs):
-            ids = torch.tensor([self.encode(prompt)])
-            return {"input_ids": ids, "attention_mask": torch.ones_like(ids)}
-
     # Equal original and hindsight scores expose the legacy epsilon at low probability.
     old = torch.tensor([[-15., -17.], [-1., 0.]] * 2)
     responses = torch.tensor([[1, 2], [3, 0]] * 2)
@@ -234,7 +308,7 @@ def test_relace_old_scores_every_response_and_uses_original_ratio(monkeypatch):
                          uid=np.array(["task"] * 4), traj_uid=np.array(["a", "a", "b", "b"])),
     )
     trainer = RayPPOTrainer.__new__(RayPPOTrainer)
-    trainer.tokenizer = TextTokenizer()
+    trainer.tokenizer = Tokenizer()
     trainer.config = OmegaConf.create({
         "algorithm": {"adv_estimator": "relace_old", "relace": {"hindsight_template": "webshop"}},
         "data": {"max_prompt_length": 128, "truncation": "error"},

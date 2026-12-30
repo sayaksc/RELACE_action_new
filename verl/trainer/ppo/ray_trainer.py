@@ -1307,6 +1307,11 @@ class RayPPOTrainer:
                 available_actions=str(available_actions[row_idx]),
                 current_action=str(current_actions[row_idx]),
             )
+            if template_name == "alfworld" and "probe_task" in batch.non_tensor_batch:
+                # After relabeling the main goal, strip its duplicate from the
+                # reset observation in history, just as the action probes do.
+                task = batch.non_tensor_batch["probe_task"][row_idx]
+                hindsight_prompt = hindsight_prompt.replace(f"Your task is to: {task}", "")
             input_ids, attention_mask = verl_F.tokenize_and_postprocess_data(
                 prompt=hindsight_prompt,
                 tokenizer=self.tokenizer,
