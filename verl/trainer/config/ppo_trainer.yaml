@@ -266,7 +266,7 @@ algorithm:
     gamma: ${algorithm.gamma} # discount for sparse future return G_t = gamma^(T-t) R
     smooth: true # apply optional one-step temporal smoothing to Q^H
     alpha: 0.5 # smoothing coefficient; 1.0 leaves Q^H unchanged
-    hindsight_template: "webshop_result" # WebShop final-state injection template
+    hindsight_template: "webshop_result" # alfworld | webshop | webshop_result | webshop_state_only | webshop_goal_plus_state
     no_harm: True
   filter_groups:
     enable: False

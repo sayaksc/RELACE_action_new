@@ -25,7 +25,17 @@ VAL_BATCH_SIZE=${VAL_BATCH_SIZE:-128}
 GROUP_SIZE=${GROUP_SIZE:-8}
 DATA_DIR=${DATA_DIR:-${PROJECT_DIR}/data/relace}
 ADV_ESTIMATOR=${ADV_ESTIMATOR:-relace}
-EXPERIMENT_NAME=${EXPERIMENT_NAME:-${ADV_ESTIMATOR}_${environment}_${MODEL_PATH##*/}${RELACE_GAMMA:+_gamma${RELACE_GAMMA}}_seed${SEED}}
+HINDSIGHT_TEMPLATE=${RELACE_HINDSIGHT_TEMPLATE:-$environment}
+variant=$environment
+case "$HINDSIGHT_TEMPLATE" in
+  webshop_goal_plus_state|webshop_state_only)
+    if [[ "$environment" != webshop ]]; then
+      echo "$HINDSIGHT_TEMPLATE requires the webshop environment" >&2; exit 2
+    fi
+    variant=$HINDSIGHT_TEMPLATE  # Names the run, W&B entry, and output directory.
+    ;;
+esac
+EXPERIMENT_NAME=${EXPERIMENT_NAME:-${ADV_ESTIMATOR}_${variant}_${MODEL_PATH##*/}${RELACE_GAMMA:+_gamma${RELACE_GAMMA}}_seed${SEED}}
 OUTPUT_DIR=${OUTPUT_DIR:-${PROJECT_DIR}/outputs/${EXPERIMENT_NAME}}
 LOGGER=${LOGGER:-wandb}
 mini_batch=64
@@ -71,7 +81,7 @@ cmd=("$PYTHON_BIN" "${PROJECT_DIR}/examples/relace_trainer/run_main_ppo_patched.
   "algorithm.relace.clip_max=${RELACE_CLIP_MAX:-1.2}" "algorithm.relace.omega=${RELACE_OMEGA:-1.0}"
   "algorithm.relace.gamma=${RELACE_GAMMA:-0.6}" "algorithm.relace.smooth=${RELACE_SMOOTH:-True}"
   "algorithm.relace.alpha=${RELACE_ALPHA:-0.5}" "algorithm.relace.no_harm=${RELACE_NO_HARM:-True}"
-  "algorithm.relace.hindsight_template=${RELACE_HINDSIGHT_TEMPLATE:-$environment}"
+  "algorithm.relace.hindsight_template=${HINDSIGHT_TEMPLATE}"
   "env.env_name=${env_name}" "env.seed=${SEED}" "env.max_steps=${max_steps}"
   "env.rollout.n=${GROUP_SIZE}" env.history_length=2
   "env.resources_per_worker.num_cpus=${CPUS_PER_ENV:-0.1}"

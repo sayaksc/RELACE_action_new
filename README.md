@@ -162,6 +162,13 @@ The score temperature is distinct from the generation temperature. State groupin
 
 The launcher chooses the `alfworld` or `webshop` hindsight template automatically. `RELACE_TEMP`, `RELACE_CLIP_MIN`, `RELACE_CLIP_MAX`, `RELACE_OMEGA`, `RELACE_GAMMA`, `RELACE_SMOOTH`, `RELACE_ALPHA`, `RELACE_NO_HARM`, and `RELACE_HINDSIGHT_TEMPLATE` override the corresponding settings. `RELACE_GAMMA` sets both the algorithm discount and the RELACE discount.
 
+Two experimental WebShop templates condition on a clean description of the final state. `webshop_goal_plus_state` keeps the shopping instruction and adds the outcome. `webshop_state_only` replaces the instruction with the same outcome, as a matched control. The template becomes part of the default run name and output directory. See [the leakage notes](docs/hindsight-leakage.md#clean-webshop-outcomes-opt-in) for what the outcome contains.
+
+```bash
+RELACE_HINDSIGHT_TEMPLATE=webshop_goal_plus_state bash examples/relace_trainer/run_webshop.sh
+RELACE_HINDSIGHT_TEMPLATE=webshop_state_only bash examples/relace_trainer/run_webshop.sh
+```
+
 Metrics use the `relace/` prefix, including retrospective-ratio statistics, local-advantage magnitude, success-mask statistics, and hindsight scoring time.
 
 ## Evaluate or resume
@@ -201,4 +208,6 @@ python -m pip install pytest torch numpy pandas pyarrow
 python -m pytest -q tests
 ```
 
-These checks cover numerical invariants, success protection, padding, local data preparation, and launch configuration. They do not replace an end-to-end GPU training run.
+The WebShop outcome tests also need the training packages plus `flask`, `beautifulsoup4` and `gym`, and are skipped without them. They use a small built-in catalogue, so no WebShop data or search index is required.
+
+These checks cover numerical invariants, success protection, padding, local data preparation, launch configuration, and hindsight leakage in WebShop. They do not replace an end-to-end GPU training run.

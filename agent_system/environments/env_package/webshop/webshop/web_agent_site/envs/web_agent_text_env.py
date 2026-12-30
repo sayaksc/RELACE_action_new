@@ -1,6 +1,7 @@
 import gym
 import json
 import random
+import re
 import string
 import time
 import torch
@@ -140,9 +141,52 @@ class WebAgentTextEnv(gym.Env):
                 text_list.append(self.prev_obs[-i])
         state = ' [SEP] '.join(text_list[::-1])
         self.prev_obs.append(ob)
+        # reset() switches to a new session, so record where this step ended first.
+        info = {**(info or {}), 'outcome': self._outcome_record()}
         if status['done']:
             self.reset()
         return state, status['reward'], status['done'], info
+
+    def _outcome_record(self):
+        """
+        Copies what a shopper could see on the page this step ended on.
+
+        This record conditions hindsight scoring. The goal, the reward, the search
+        keywords, the click counts and the sampled `product_prices` sit next to the
+        fields read here and must stay out of it, as must product ASINs, which
+        spell out click actions.
+        """
+        session = self.server.user_sessions[self.session]
+        # URLs are <base>/<page name>/..., or <base>/<session> on the search page.
+        page = {
+            'done': 'purchase',
+            'item_page': 'product',
+            'item_sub_page': 'product_details',
+            'search_results': 'results',
+        }.get(self.browser.current_url.split('/')[3], 'search')
+
+        def visible(text, asin):
+            asins = rf'\b(?:{re.escape(asin)}|b0[0-9a-z]{{8}})\b'
+            return ' '.join(re.sub(asins, ' ', str(text), flags=re.IGNORECASE).split())
+
+        def product(asin):
+            item = self.server.product_item_dict[asin]
+            return {'title': visible(item['Title'], asin) or 'an untitled product', 'price': item['Price']}
+
+        record = {'page': page}
+        if page == 'results':
+            links = self._parse_html().find_all(class_='product-link')
+            record['listed'] = [product(link.get_text()) for link in links]
+        elif page != 'search':
+            asin = session['asin']
+            record.update(product(asin))
+            # The session keeps options in click order. Use the page's order instead.
+            shown = list(self.server.product_item_dict[asin]['options'])
+            record['options'] = {
+                visible(name, asin): visible(session['options'][name], asin)
+                for name in shown if name in session['options']
+            }
+        return record
 
     def get_available_actions(self):
         """Returns list of available actions at the current step"""

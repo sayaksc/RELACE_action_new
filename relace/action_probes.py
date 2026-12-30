@@ -5,6 +5,8 @@ from dataclasses import dataclass
 import torch
 from torch.nn.utils.rnn import pad_sequence
 
+from relace.webshop_outcome import OUTCOME_TEMPLATES
+
 
 GOALS = {
     "webshop": "Navigate the website to reach the following exact target page state:\n[Target Page]: ",
@@ -21,6 +23,15 @@ def choice_label(index):
     return label
 
 
+def hindsight_goal(task, final_obs, template):
+    """The goal field of a hindsight prompt, shared by action and full-response scoring."""
+    if template == "webshop_goal_plus_state":
+        return f"{task}\n\nObserved final state:\n{final_obs}"
+    if template == "webshop_state_only":
+        template = "webshop"
+    return GOALS[template] + final_obs
+
+
 def probe_prompts(task, history, observation, candidates, final_obs, template):
     if template == "alfworld":
         # The reset observation embeds the task, including when recalled in history.
@@ -34,7 +45,7 @@ def probe_prompts(task, history, observation, candidates, final_obs, template):
     original = f"Task:\n{task}{body}"
     if template == "webshop_result":
         return original, original + f"\nRESULT: {final_obs}\n"
-    return original, f"Task:\n{GOALS[template]}{final_obs}{body}"
+    return original, f"Task:\n{hindsight_goal(task, final_obs, template)}{body}"
 
 
 @dataclass
@@ -83,7 +94,7 @@ def _encode_choices(tokenizer, content, labels, max_prompt, chat_kwargs):
 def probe_probabilities(metadata, probabilities, tokenizer, template, max_prompt, max_response, chat_kwargs, score):
     """Fill [rollout row, original/hindsight] at base temperature 1. NaN requests paired fallback."""
     keys = ("probe_menu", "probe_task", "probe_history", "anchor_obs", "final_obs")
-    if any(key not in metadata for key in keys) or template not in (*GOALS, "webshop_result"):
+    if any(key not in metadata for key in keys) or template not in (*GOALS, "webshop_result", *OUTCOME_TEMPLATES):
         return
     single, sequences = [], []
     single_rows, sequence_rows = [], []

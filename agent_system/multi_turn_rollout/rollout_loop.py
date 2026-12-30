@@ -25,6 +25,7 @@ from agent_system.multi_turn_rollout.utils import process_image, to_list_of_dict
 from agent_system.environments import EnvironmentManagerBase
 from typing import List, Dict
 from verl.protocol import pad_dataproto_to_divisor, unpad_dataproto
+from relace.webshop_outcome import OUTCOME_TEMPLATES, describe_outcome
 
 class TrajectoryCollector:
     def __init__(self, config, tokenizer: PreTrainedTokenizer, processor=None):
@@ -39,6 +40,11 @@ class TrajectoryCollector:
         self.config = config
         self.tokenizer = tokenizer
         self.processor = processor
+
+    def _uses_webshop_outcome(self):
+        algorithm = self.config.algorithm
+        return (algorithm.adv_estimator in ("relace", "relace_old")
+                and algorithm.get("relace", {}).get("hindsight_template") in OUTCOME_TEMPLATES)
 
     def preprocess_single_sample(
         self,
@@ -189,6 +195,8 @@ class TrajectoryCollector:
             row_dict['prompt_text'] = raw_prompt
             if estimator == "relace" and 'probe_history' in obs:
                 row_dict['probe_history'] = obs['probe_history'][item]
+                row_dict['probe_task'] = obs['task'][item]
+            elif self._uses_webshop_outcome():
                 row_dict['probe_task'] = obs['task'][item]
             if hindsight_input is not None:
                 row_dict.update({
@@ -451,6 +459,10 @@ class TrajectoryCollector:
                 # The rendered ALFWorld prompt repeats the task and recent actions.
                 # Use the game feedback as the target for hindsight scoring.
                 next_obs_texts = next_obs_
+            elif self._uses_webshop_outcome():
+                # The checkout page shows the score and the rendered prompt repeats the
+                # goal and actions. Describe the state recorded by the environment.
+                next_obs_texts = [describe_outcome(info.get('outcome')) for info in infos]
             if next_obs_texts is not None:
                 final_state_mask = np.logical_and(active_masks, dones)
                 if _step == self.config.env.max_steps - 1:

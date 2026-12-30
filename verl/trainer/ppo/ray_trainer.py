@@ -67,6 +67,7 @@ from verl.utils.tracking import ValidationGenerationsLogger
 from verl.workers.rollout.async_server import AsyncLLMServerManager
 from gigpo import core_gigpo
 from relace import action_probes, core_relace
+from relace.webshop_outcome import OUTCOME_TEMPLATES
 from agent_system.multi_turn_rollout import TrajectoryCollector, adjust_batch
 
 
@@ -1193,6 +1194,7 @@ class RayPPOTrainer:
         current_observation: str = "",
         available_actions: str = "",
         current_action: str = "",
+        task: str = "",
     ) -> str:
         """
         Relabels the WebShop goal while preserving the system persona, 
@@ -1255,6 +1257,16 @@ class RayPPOTrainer:
                 print(f"WARNING (Hindsight): Could not find '{task_prefix}' in the prompt. Hindsight relabeling failed.")
                 
             return new_prompt
+        elif template_name in OUTCOME_TEMPLATES:
+            # Match the whole task, not just its first line, and only its first
+            # occurrence. Later ones could only be the agent's own past actions.
+            task_line = f"Your task is to: {task}."
+            if not task or not final_obs or task_line not in prompt_text:
+                raise ValueError(f"{template_name} needs the shopping task in the prompt and a recorded outcome.")
+            goal = action_probes.hindsight_goal(f"{task}.", final_obs, template_name)
+            if template_name == "webshop_goal_plus_state":
+                goal += "\n"  # Set the outcome apart from the history or observation that follows.
+            return prompt_text.replace(task_line, f"Your task is to: {goal}", 1)
 
         raise ValueError(f"Unsupported RELACE hindsight_template: {template_name}")
 
@@ -1291,7 +1303,9 @@ class RayPPOTrainer:
         current_steps = batch.non_tensor_batch.get("hindsight_current_step", np.array([""] * len(batch), dtype=object))
         current_observations = batch.non_tensor_batch.get("hindsight_current_observation", np.array([""] * len(batch), dtype=object))
         available_actions = batch.non_tensor_batch.get("hindsight_available_actions", np.array([""] * len(batch), dtype=object))
+        tasks = batch.non_tensor_batch.get("probe_task", np.array([""] * len(batch), dtype=object))
 
+        overlong = 0
         prompt_ids = []
         prompt_attention_masks = []
         for row_idx, (prompt_text, final_state) in enumerate(zip(prompt_texts, final_obs)):
@@ -1306,7 +1320,14 @@ class RayPPOTrainer:
                 current_observation=str(current_observations[row_idx]),
                 available_actions=str(available_actions[row_idx]),
                 current_action=str(current_actions[row_idx]),
+                task=str(tasks[row_idx]),
             )
+            if (template_name in OUTCOME_TEMPLATES
+                    and len(self.tokenizer.encode(hindsight_prompt, add_special_tokens=False)) > self.config.data.max_prompt_length):
+                # Truncation could drop the instruction or the outcome. Score the
+                # original prompt instead, which gives this step a neutral ratio of 1.
+                hindsight_prompt = prompt_text
+                overlong += 1
             if template_name == "alfworld" and "probe_task" in batch.non_tensor_batch:
                 # After relabeling the main goal, strip its duplicate from the
                 # reset observation in history, just as the action probes do.
@@ -1322,6 +1343,8 @@ class RayPPOTrainer:
             )
             prompt_ids.append(input_ids[0])
             prompt_attention_masks.append(attention_mask[0])
+        if overlong:
+            print(f"WARNING (Hindsight): {overlong} of {len(batch)} prompts had no room for the outcome and get a neutral ratio.")
 
         prompt_ids = torch.stack(prompt_ids, dim=0)
         prompt_attention_mask = torch.stack(prompt_attention_masks, dim=0)

@@ -50,6 +50,51 @@ def test_relace_old_launch(environment):
     assert f'trainer.default_local_dir={ROOT}/outputs/{name}' in args
 
 
+def launch_args(script='run_webshop.sh', *arguments, **variables):
+    env = {k: v for k, v in os.environ.items() if not k.startswith('RELACE_')}
+    for name in ['EXPERIMENT_NAME', 'OUTPUT_DIR', 'ADV_ESTIMATOR', 'MODEL_PATH', 'SEED', 'PROJECT_DIR', 'LOGGER']:
+        env.pop(name, None)
+    env.update(DRY_RUN='1', **variables)
+    command = subprocess.check_output(
+        ['bash', str(ROOT / 'examples/relace_trainer' / script), *arguments], env=env, text=True, stderr=subprocess.PIPE)
+    return dict(arg.split('=', 1) for arg in shlex.split(command) if '=' in arg)
+
+
+def test_outcome_templates_change_only_the_template_and_run_name():
+    default = launch_args()
+    assert default['trainer.experiment_name'] == 'relace_webshop_Qwen2.5-1.5B-Instruct_seed0'
+    # Existing templates keep their run names.
+    result = launch_args(RELACE_HINDSIGHT_TEMPLATE='webshop_result')
+    assert result == {**default, 'algorithm.relace.hindsight_template': 'webshop_result'}
+
+    for template in ('webshop_goal_plus_state', 'webshop_state_only'):
+        name = f'relace_{template}_Qwen2.5-1.5B-Instruct_seed0'
+        output = f'{ROOT}/outputs/{name}'
+        assert launch_args(RELACE_HINDSIGHT_TEMPLATE=template) == {
+            **default,
+            'algorithm.relace.hindsight_template': template,
+            'trainer.experiment_name': name,
+            'trainer.default_local_dir': output,
+            'hydra.run.dir': f'{output}/hydra',
+            'hydra.sweep.dir': f'{output}/hydra',
+        }
+        gamma = launch_args('run_webshop_gamma0.95.sh', RELACE_HINDSIGHT_TEMPLATE=template)
+        assert gamma['trainer.experiment_name'] == f'relace_{template}_Qwen2.5-1.5B-Instruct_gamma0.95_seed0'
+
+
+def test_outcome_template_respects_explicit_names_and_environment():
+    args = launch_args('run_webshop.sh', 'trainer.experiment_name=cli', EXPERIMENT_NAME='mine', OUTPUT_DIR='/tmp/mine',
+                       RELACE_HINDSIGHT_TEMPLATE='webshop_goal_plus_state')
+    assert args['trainer.experiment_name'] == 'cli'  # Hydra keeps the last value.
+    assert args['trainer.default_local_dir'] == '/tmp/mine'
+    args = launch_args(EXPERIMENT_NAME='mine', RELACE_HINDSIGHT_TEMPLATE='webshop_state_only')
+    assert args['trainer.experiment_name'] == 'mine'
+    assert args['trainer.default_local_dir'] == f'{ROOT}/outputs/mine'
+    with pytest.raises(subprocess.CalledProcessError) as error:
+        launch_args('run.sh', 'alfworld', RELACE_HINDSIGHT_TEMPLATE='webshop_state_only')
+    assert 'requires the webshop environment' in error.value.stderr
+
+
 def test_launch_defaults_to_wandb(monkeypatch):
     monkeypatch.delenv('LOGGER', raising=False)
     monkeypatch.delenv('WANDB_API_KEY', raising=False)
