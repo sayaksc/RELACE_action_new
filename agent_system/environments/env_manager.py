@@ -382,5 +382,20 @@ def make_envs(config):
         import time
         time.sleep((config.data.train_batch_size * group_n + config.data.val_batch_size) * 0.1) # wait for the envs to be ready
         return envs, val_envs
+    elif "sciworld" in config.env.env_name.lower():
+        from agent_system.environments.env_package.sciworld import (
+            SciWorldEnvironmentManager, build_sciworld_envs, load_variations, sciworld_projection)
+        env_kwargs = {
+                    'max_steps': config.env.max_steps,
+                    'simplifications_preset': config.env.sciworld.simplifications_preset,
+                    'variations': load_variations(config.env.sciworld.split),
+                    }
+        _envs = build_sciworld_envs(seed=config.env.seed, env_num=config.data.train_batch_size, group_n=group_n, is_train=True, env_kwargs=env_kwargs, resources_per_worker=resources_per_worker)
+        _val_envs = build_sciworld_envs(seed=config.env.seed + 1000, env_num=config.data.val_batch_size, group_n=1, is_train=False, env_kwargs=env_kwargs, resources_per_worker=resources_per_worker)
+
+        projection_f = partial(sciworld_projection)
+        envs = SciWorldEnvironmentManager(_envs, projection_f, config)
+        val_envs = SciWorldEnvironmentManager(_val_envs, projection_f, config)
+        return envs, val_envs
     else:
-        raise ValueError(f"Unsupported environment: {config.env.env_name}; use ALFWorld or WebShop")
+        raise ValueError(f"Unsupported environment: {config.env.env_name}; use ALFWorld, WebShop or ScienceWorld")

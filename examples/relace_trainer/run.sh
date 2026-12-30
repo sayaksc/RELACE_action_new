@@ -2,13 +2,16 @@
 # RELACE launch settings follow Appendix C of the accompanying manuscript.
 set -euo pipefail
 
-environment=${1:?Usage: run.sh alfworld|webshop [vllm] [Hydra overrides...]}
+environment=${1:?Usage: run.sh alfworld|webshop|sciworld [vllm] [Hydra overrides...]}
 shift
 ENGINE=vllm
+log_prob_micro_batch=16
 if [[ ${1:-} == vllm ]]; then shift; fi
 case "$environment" in
   alfworld) env_name=alfworld/AlfredTWEnv; max_steps=50; gpu_memory=0.3 ;;
   webshop) env_name=webshop; max_steps=15; gpu_memory=0.6 ;;
+  # Action menus are long (mean 380 commands), so fewer probe prompts fit in one log-prob micro-batch.
+  sciworld) env_name=sciworld; max_steps=30; gpu_memory=0.6; log_prob_micro_batch=4 ;;
   *) echo "Unsupported environment: $environment" >&2; exit 2 ;;
 esac
 
@@ -24,7 +27,17 @@ TRAIN_BATCH_SIZE=${TRAIN_BATCH_SIZE:-16}
 VAL_BATCH_SIZE=${VAL_BATCH_SIZE:-128}
 GROUP_SIZE=${GROUP_SIZE:-8}
 DATA_DIR=${DATA_DIR:-${PROJECT_DIR}/data/relace}
-EXPERIMENT_NAME=${EXPERIMENT_NAME:-relace_${environment}_${MODEL_PATH##*/}${RELACE_GAMMA:+_gamma${RELACE_GAMMA}}_seed${SEED}}
+# Give dynamic runs a separate checkpoint directory, including when enabled via Hydra.
+dynamic=${RELACE_DYNAMIC_SAMPLING:-False}
+for arg in "$@"; do
+  if [[ $arg == algorithm.filter_groups.enable=* ]]; then dynamic=${arg#*=}; fi
+done
+case "$dynamic" in
+  1|[Tt][Rr][Uu][Ee]) dynamic=True; sampling_suffix=_dynamic ;;
+  0|[Ff][Aa][Ll][Ss][Ee]) dynamic=False; sampling_suffix= ;;
+  *) echo 'RELACE_DYNAMIC_SAMPLING must be True or False' >&2; exit 2 ;;
+esac
+EXPERIMENT_NAME=${EXPERIMENT_NAME:-relace_${environment}_${MODEL_PATH##*/}${RELACE_GAMMA:+_gamma${RELACE_GAMMA}}${sampling_suffix}_seed${SEED}}
 OUTPUT_DIR=${OUTPUT_DIR:-${PROJECT_DIR}/outputs/${EXPERIMENT_NAME}}
 LOGGER=${LOGGER:-console}
 mini_batch=64
@@ -53,7 +66,7 @@ cmd=("$PYTHON_BIN" "${PROJECT_DIR}/examples/relace_trainer/run_main_ppo_patched.
   actor_rollout_ref.model.enable_gradient_checkpointing=True
   actor_rollout_ref.actor.fsdp_config.param_offload=False
   actor_rollout_ref.actor.fsdp_config.optimizer_offload=False
-  actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=16
+  "actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu=${log_prob_micro_batch}"
   actor_rollout_ref.rollout.tensor_model_parallel_size=1 "actor_rollout_ref.rollout.name=${ENGINE}"
   "actor_rollout_ref.rollout.gpu_memory_utilization=${GPU_MEMORY_UTILIZATION:-$gpu_memory}"
   actor_rollout_ref.rollout.enable_chunked_prefill=False
@@ -63,6 +76,8 @@ cmd=("$PYTHON_BIN" "${PROJECT_DIR}/examples/relace_trainer/run_main_ppo_patched.
   actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=16 actor_rollout_ref.ref.fsdp_config.param_offload=False
   actor_rollout_ref.actor.use_invalid_action_penalty=False
   algorithm.use_kl_in_reward=False "algorithm.gamma=${RELACE_GAMMA:-0.6}"
+  "algorithm.filter_groups.enable=${dynamic}"
+  "algorithm.filter_groups.max_num_gen_batches=${RELACE_MAX_NUM_GEN_BATCHES:-10}"
   algorithm.gigpo.mode=mean_std_norm algorithm.gigpo.enable_similarity=True algorithm.gigpo.similarity_thresh=0.95
   "algorithm.relace.temp=${RELACE_TEMP:-1.0}" "algorithm.relace.clip_min=${RELACE_CLIP_MIN:-0.8}"
   "algorithm.relace.clip_max=${RELACE_CLIP_MAX:-1.2}" "algorithm.relace.omega=${RELACE_OMEGA:-1.0}"

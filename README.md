@@ -72,6 +72,15 @@ The helper installs WebShop-specific runtime dependencies, downloads the 1,000-p
 
 The supplied launcher uses `env.webshop.use_small=True`, matching the catalog prepared by this helper. Downloaded datasets and indexes are not included in the repository. Set `JAVA_HOME` to your Java 11 installation if Pyserini cannot locate the JVM.
 
+### ScienceWorld
+
+```bash
+python -m pip install scienceworld==1.2.3
+conda install -c conda-forge openjdk=11 -y
+```
+
+Each environment runs its own JVM; the default profile needs about 100 GB of RAM for them. Splits, rewards and metrics are described in the [ScienceWorld notes](agent_system/environments/env_package/sciworld/README.md).
+
 ## Train RELACE
 
 Run from the repository root after preparing the chosen environment:
@@ -80,6 +89,7 @@ Run from the repository root after preparing the chosen environment:
 # Qwen2.5-1.5B-Instruct
 bash examples/relace_trainer/run_alfworld.sh
 bash examples/relace_trainer/run_webshop.sh
+bash examples/relace_trainer/run_sciworld.sh
 
 # Qwen2.5-7B-Instruct
 MODEL_PATH=Qwen/Qwen2.5-7B-Instruct bash examples/relace_trainer/run_alfworld.sh
@@ -115,6 +125,23 @@ DRY_RUN=1 bash examples/relace_trainer/run_alfworld.sh
 
 Logging defaults to the console. To enable Weights & Biases, supply `WANDB_API_KEY` through your environment and set `LOGGER=wandb`. No API keys are stored in the repository or required for console logging.
 
+### Dynamic sampling
+
+Enable whole-group dynamic sampling as in GiGPO and GraphGPO with either launcher. It is off by default.
+
+```bash
+RELACE_DYNAMIC_SAMPLING=True bash examples/relace_trainer/run_webshop.sh
+RELACE_DYNAMIC_SAMPLING=True RELACE_MAX_NUM_GEN_BATCHES=4 bash examples/relace_trainer/run_alfworld.sh
+```
+
+The [sampler](agent_system/dynamic_sampling.py) compares total environment rewards within each task before RELACE scores the actions. It keeps the entire group if any two returns differ. The supplied text environments reward a win with 10 and a loss with 0, so a qualifying group contains both wins and losses. [WebShop](agent_system/environments/env_package/webshop/envs.py) reports partial scores separately. Two different partial scores both count as losses. Equal returns give no episode-level contrast, though successful trajectories can still carry local credit.
+
+Each attempt resets the full batch of environments. By default, it generates 16 groups of 8 trajectories. The sampler accumulates qualifying groups across attempts until it has at least 16. For example, if 10 groups qualify on the first attempt and 9 on the second, all 19 groups train together. If the sampler reaches the attempt limit, it adds the entire final batch, including all-success and all-failure groups. Validation always uses one ordinary pass.
+
+`RELACE_DYNAMIC_SAMPLING` sets `algorithm.filter_groups.enable`. `RELACE_MAX_NUM_GEN_BATCHES` sets `algorithm.filter_groups.max_num_gen_batches` (default 10, including the first attempt). Dynamic sampling requires `GROUP_SIZE` of at least 2 and a positive attempt limit. Dynamic runs add `_dynamic` to the default experiment name to keep checkpoints separate. PPO clipping and RELACE scoring settings stay unchanged.
+
+The trainer logs `sampling/num_gen_batches`, `sampling/generated_groups`, and `sampling/retained_groups`. The retained count is the sum of `sampling/mixed_reward_groups` and `sampling/fallback_groups` (equal-return groups from the final allowed attempt). Training reward and success metrics describe the selected trajectories.
+
 ## Configuration
 
 Select RELACE with `algorithm.adv_estimator=relace`. Its settings live under `algorithm.relace` in [ppo_trainer.yaml](verl/trainer/config/ppo_trainer.yaml). The launchers set the following defaults from Appendix C:
@@ -135,12 +162,14 @@ Select RELACE with `algorithm.adv_estimator=relace`. Its settings live under `al
 | State similarity threshold | `0.95` |
 | PPO mini-batch size | 64; 128 for WebShop 7B |
 | Rollout / validation temperature | `1.0` / `0.4` |
-| Episode limit | ALFWorld: 50; WebShop: 15 |
+| Episode limit | ALFWorld: 50; WebShop: 15; ScienceWorld: 30 |
 | Validation frequency | Every 5 training steps |
 
 The score temperature is distinct from the generation temperature. State grouping is configured through `algorithm.gigpo.enable_similarity`, `algorithm.gigpo.similarity_thresh`, and `algorithm.gigpo.mode` because RELACE reuses GiGPO's grouping utilities.
 
-The launcher chooses the `alfworld` or `webshop` hindsight template automatically. `RELACE_TEMP`, `RELACE_CLIP_MIN`, `RELACE_CLIP_MAX`, `RELACE_OMEGA`, `RELACE_GAMMA`, `RELACE_SMOOTH`, `RELACE_ALPHA`, `RELACE_NO_HARM`, and `RELACE_HINDSIGHT_TEMPLATE` override the corresponding settings. `RELACE_GAMMA` sets both the algorithm discount and the RELACE discount.
+ScienceWorld states have hundreds of valid commands (median about 200, maximum about 2,800), so `run_sciworld.sh` differs from the other environments in two ways. The action probes use only answer labels that are a single token (1,544 for Qwen2.5), which keeps scoring to one forward pass per prompt. The log-prob micro-batch is 4 because the probe prompts are long. Steps whose menu has more commands than labels, or whose probe prompt exceeds `data.max_prompt_length`, use sequence scoring instead: about 16% of states at 8,192 tokens and 2% at 16,384. The `relace/probe_*` metrics report how many steps were scored each way and why.
+
+The launcher chooses the `alfworld`, `webshop` or `sciworld` hindsight template automatically. `RELACE_TEMP`, `RELACE_CLIP_MIN`, `RELACE_CLIP_MAX`, `RELACE_OMEGA`, `RELACE_GAMMA`, `RELACE_SMOOTH`, `RELACE_ALPHA`, `RELACE_NO_HARM`, and `RELACE_HINDSIGHT_TEMPLATE` override the corresponding settings. `RELACE_GAMMA` sets both the algorithm discount and the RELACE discount.
 
 Metrics use the `relace/` prefix, including retrospective-ratio statistics, local-advantage magnitude, success-mask statistics, and hindsight scoring time.
 
@@ -162,7 +191,7 @@ Use an existing `global_step_<step>` directory from your run. Omit `trainer.val_
 
 ```text
 relace/                         RELACE advantage estimation
-examples/relace_trainer/         ALFWorld and WebShop launchers
+examples/relace_trainer/         ALFWorld, WebShop and ScienceWorld launchers
 examples/data_preprocess/        Local placeholder-data preparation
 agent_system/                   Environment adapters, memory, and rollouts
 verl/                           Training framework and workers

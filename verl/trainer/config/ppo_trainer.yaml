@@ -324,3 +324,6 @@ env:
     observation_mode: text_rich
     use_small: True
     human_goals: False
+  sciworld:
+    split: L0 # L0: dev variations of the training tasks, L1: their test variations, L2: unseen tasks
+    simplifications_preset: easy

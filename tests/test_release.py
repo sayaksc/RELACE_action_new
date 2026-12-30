@@ -16,21 +16,41 @@ ROOT = Path(__file__).resolve().parents[1]
     ('webshop', 'Qwen/Qwen2.5-1.5B-Instruct', '64', '15'),
     ('alfworld', 'Qwen/Qwen2.5-7B-Instruct', '64', '50'),
     ('webshop', 'Qwen/Qwen2.5-7B-Instruct', '128', '15'),
+    ('sciworld', 'Qwen/Qwen2.5-1.5B-Instruct', '64', '30'),
 ])
 def test_launch_profile(environment, model, mini_batch, max_steps):
     env = dict(os.environ, DRY_RUN='1', MODEL_PATH=model, LOGGER='console', RELACE_GAMMA='0.6')
-    for name in ['PPO_MINI_BATCH_SIZE', 'PROJECT_DIR']:
+    for name in ['PPO_MINI_BATCH_SIZE', 'PROJECT_DIR', 'RELACE_DYNAMIC_SAMPLING']:
         env.pop(name, None)
     command = subprocess.check_output(['bash', str(ROOT / f'examples/relace_trainer/run_{environment}.sh'),
                                        'vllm', 'trainer.total_training_steps=7'], env=env, text=True)
     args = shlex.split(command)
     assert 'algorithm.adv_estimator=relace' in args
+    assert 'algorithm.filter_groups.enable=False' in args
     assert 'algorithm.relace.gamma=0.6' in args
     assert f'algorithm.relace.hindsight_template={environment}' in args
     assert f'actor_rollout_ref.actor.ppo_mini_batch_size={mini_batch}' in args
     assert f'env.max_steps={max_steps}' in args
     assert args[-1] == 'trainer.total_training_steps=7'
     assert Path(args[1]).is_file()
+
+
+@pytest.mark.parametrize('environment', ['alfworld', 'webshop', 'sciworld'])
+def test_dynamic_sampling_launcher(environment):
+    env = dict(os.environ, DRY_RUN='1', LOGGER='console', RELACE_DYNAMIC_SAMPLING='True',
+               RELACE_MAX_NUM_GEN_BATCHES='4')
+    for name in ['EXPERIMENT_NAME', 'OUTPUT_DIR', 'PROJECT_DIR']:
+        env.pop(name, None)
+    command = ['bash', str(ROOT / f'examples/relace_trainer/run_{environment}.sh')]
+    args = shlex.split(subprocess.check_output(command, env=env, text=True))
+    assert 'algorithm.adv_estimator=relace' in args
+    assert 'algorithm.filter_groups.enable=True' in args
+    assert 'algorithm.filter_groups.max_num_gen_batches=4' in args
+    assert any(arg.startswith('trainer.default_local_dir=') and '_dynamic_seed' in arg for arg in args)
+    overrides = ['algorithm.filter_groups.enable=False', 'algorithm.filter_groups.max_num_gen_batches=2']
+    args = shlex.split(subprocess.check_output(command + overrides, env=env, text=True))
+    assert args[-2:] == overrides
+    assert all('_dynamic_seed' not in arg for arg in args if arg.startswith('trainer.default_local_dir='))
 
 
 def test_data_preparation_is_local_and_has_expected_schema():

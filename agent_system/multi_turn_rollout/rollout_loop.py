@@ -21,7 +21,8 @@ from verl.utils.model import compute_position_id_with_mask
 import verl.utils.torch_functional as verl_F
 from transformers import PreTrainedTokenizer
 import uuid
-from agent_system.multi_turn_rollout.utils import process_image, to_list_of_dict, torch_to_numpy, filter_group_data
+from agent_system.dynamic_sampling import RolloutBatch, collect_dynamic_rollouts
+from agent_system.multi_turn_rollout.utils import process_image, to_list_of_dict, torch_to_numpy
 from agent_system.environments import EnvironmentManagerBase
 from typing import List, Dict
 from verl.protocol import pad_dataproto_to_divisor, unpad_dataproto
@@ -189,6 +190,8 @@ class TrajectoryCollector:
             if 'probe_history' in obs:
                 row_dict['probe_history'] = obs['probe_history'][item]
                 row_dict['probe_task'] = obs['task'][item]
+                if 'probe_observation' in obs:
+                    row_dict['probe_observation'] = obs['probe_observation'][item]
             if hindsight_input is not None:
                 row_dict.update({
                     'hindsight_step_count': str(hindsight_input["step_count"]),
@@ -271,11 +274,17 @@ class TrajectoryCollector:
             DataProto: Collected and organized trajectory data
         """
         batch_size = len(total_batch_list)
+        for field in (episode_rewards, episode_lengths, traj_uid, tool_callings, final_obs):
+            if field is not None and len(field) != batch_size:
+                raise ValueError("Rollout metadata must have one entry per trajectory")
 
         success_rate = {}
         for key, value in success.items():
             success_rate[key] = np.mean(value)
         
+        # ScienceWorld pays partial credit to failed episodes, so a positive return is not a success there.
+        solved = success['success_rate'] if 'sciworld' in str(self.config.env.get('env_name')).lower() else episode_rewards
+
         effective_batch = []
         for bs in range(batch_size):
             # sum the rewards for each data in total_batch_list[bs]
@@ -303,14 +312,14 @@ class TrajectoryCollector:
                     # 'success' is not a node, no state has a path to it, and every
                     # distance-to-success collapses to the same value. Same convention as
                     # The collector preserves successor observations for diagnostics.
-                    if (episode_rewards[bs] > 0) and (step == len(total_batch_list[bs]) - 1):
+                    if (solved[bs] > 0) and (step == len(total_batch_list[bs]) - 1):
                         data['next_obs'] = 'success'
                     effective_batch.append(data)
                 else:
                     # Episode finished before max_steps: the terminal step is the last
                     # active one, already appended on the previous iteration.
                     if (step > 0 and effective_batch
-                            and episode_rewards[bs] > 0
+                            and solved[bs] > 0
                             and total_batch_list[bs][step - 1]['active_masks']):
                         effective_batch[-1]['next_obs'] = 'success'
 
@@ -325,7 +334,7 @@ class TrajectoryCollector:
             gen_batch: DataProto, 
             actor_rollout_wg, 
             envs: EnvironmentManagerBase,
-            ) -> DataProto:
+            ) -> RolloutBatch:
         """
         Collects trajectories through parallel agent-environment agent_loop.
         Parameters:
@@ -343,8 +352,8 @@ class TrajectoryCollector:
 
         batch_size = len(gen_batch.batch)
 
-        # Initial observations from the environment
-        obs, infos = envs.reset(kwargs=gen_batch.non_tensor_batch.pop('env_kwargs', None))
+        # Dynamic sampling reuses these reset arguments on every generation attempt.
+        obs, infos = envs.reset(kwargs=gen_batch.non_tensor_batch.get('env_kwargs'))
 
         lenght_obs = len(obs['text']) if obs['text'] is not None else len(obs['image'])
         assert len(gen_batch.batch) == lenght_obs, f"gen_batch size {len(gen_batch.batch)} does not match obs size {lenght_obs}"
@@ -405,7 +414,9 @@ class TrajectoryCollector:
             next_obs, rewards, dones, infos = envs.step(text_actions)
             if self.config.algorithm.adv_estimator == "relace":
                 batch.non_tensor_batch['probe_menu'] = np.array(
-                    [info.get('probe_menu') if info.get('is_action_valid') else None for info in infos],
+                    # ScienceWorld reports parsing separately: a menu is usable if only the reasoning is malformed.
+                    [info.get('probe_menu') if info.get('is_action_valid') or 'is_action_parsed' in info else None
+                     for info in infos],
                     dtype=object,
                 )
 
@@ -449,8 +460,9 @@ class TrajectoryCollector:
                 final_state_mask = np.logical_and(active_masks, dones)
                 if _step == self.config.env.max_steps - 1:
                     final_state_mask = np.logical_or(final_state_mask, active_masks)
+                final_states = next_obs.get('final_state', next_obs_texts)
                 for env_idx in np.where(final_state_mask)[0]:
-                    final_obs[env_idx] = next_obs_texts[env_idx]
+                    final_obs[env_idx] = final_states[env_idx]
             
             # Update episode lengths for active environments
             batch_list: list[dict] = to_list_of_dict(batch)
@@ -476,80 +488,7 @@ class TrajectoryCollector:
                     episode_lengths=episode_lengths,
                     )
         
-        return total_batch_list, episode_rewards, episode_lengths, success, traj_uid, tool_callings, final_obs
-    
-    def dynamic_multi_turn_loop(
-            self,
-            gen_batch: DataProto, 
-            actor_rollout_wg, 
-            envs: EnvironmentManagerBase,
-            ) -> DataProto:
-        """
-        Conduct dynamic rollouts until a target batch size is met. 
-        Keeps sampling until the desired number of effective trajectories is collected.
-        Adopted from DAPO (https://arxiv.org/abs/2503.14476)
-
-        Args:
-            gen_batch (DataProto): Initial batch for rollout.
-            actor_rollout_wg: Actor model workers for generating responses.
-            envs (EnvironmentManagerBase): Environment manager instance.
-
-        Returns:
-            total_batch_list (List[Dict]): Complete set of rollout steps.
-            total_episode_rewards (np.ndarray): Accumulated rewards.
-            total_episode_lengths (np.ndarray): Lengths per episode.
-            total_success (Dict[str, np.ndarray]): Success metrics.
-            total_traj_uid (np.ndarray): Trajectory IDs.
-        """
-        total_batch_list = []
-        total_episode_rewards = []
-        total_episode_lengths = []
-        total_success = []
-        total_traj_uid = []
-        total_tool_callings = []
-        total_final_obs = []
-        try_count: int = 0
-        max_try_count = self.config.algorithm.filter_groups.max_num_gen_batches
-
-        while len(total_batch_list) < self.config.data.train_batch_size * self.config.env.rollout.n and try_count < max_try_count:
-
-            if len(total_batch_list) > 0:
-                print(f"valid num={len(total_batch_list)} < target num={self.config.data.train_batch_size * self.config.env.rollout.n}. Keep generating... ({try_count}/{max_try_count})")
-            try_count += 1
-
-            batch_list, episode_rewards, episode_lengths, success, traj_uid, tool_callings, final_obs = self.vanilla_multi_turn_loop(
-                gen_batch=gen_batch,
-                actor_rollout_wg=actor_rollout_wg,
-                envs=envs,
-            )
-            batch_list, episode_rewards, episode_lengths, success, traj_uid, tool_callings, final_obs = filter_group_data(
-                batch_list=batch_list,
-                episode_rewards=episode_rewards,
-                episode_lengths=episode_lengths,
-                success=success,
-                traj_uid=traj_uid,
-                tool_callings=tool_callings,
-                config=self.config,
-                last_try=(try_count == max_try_count),
-                final_obs=final_obs,
-            )
-            
-            total_batch_list += batch_list
-            total_episode_rewards.append(episode_rewards)
-            total_episode_lengths.append(episode_lengths)
-            total_success.append(success)
-            total_traj_uid.append(traj_uid)
-            total_tool_callings.append(tool_callings)
-            total_final_obs.append(final_obs)
-
-        total_episode_rewards = np.concatenate(total_episode_rewards, axis=0)
-        total_episode_lengths = np.concatenate(total_episode_lengths, axis=0)
-        total_success = {key: np.concatenate([success[key] for success in total_success], axis=0) for key in total_success[0].keys()}
-        total_traj_uid = np.concatenate(total_traj_uid, axis=0)
-        total_tool_callings = np.concatenate(total_tool_callings, axis=0)
-        total_final_obs = np.concatenate(total_final_obs, axis=0)
-
-        return total_batch_list, total_episode_rewards, total_episode_lengths, total_success, total_traj_uid, total_tool_callings, total_final_obs
+        return RolloutBatch(total_batch_list, episode_rewards, episode_lengths, success, traj_uid, tool_callings, final_obs)
 
     def multi_turn_loop(
             self,
@@ -572,39 +511,19 @@ class TrajectoryCollector:
         """
         if is_train:
             gen_batch = gen_batch.repeat(repeat_times=self.config.env.rollout.n, interleave=True)
-            
-        # Initial observations from the environment
-        if self.config.algorithm.filter_groups.enable and is_train:
-            # Dynamic Sampling (for DAPO and Dynamic GiGPO)
-            total_batch_list, total_episode_rewards, total_episode_lengths, total_success, total_traj_uid, totoal_tool_callings, total_final_obs = \
-                self.dynamic_multi_turn_loop(
-                gen_batch=gen_batch,
-                actor_rollout_wg=actor_rollout_wg,
-                envs=envs,
-            )
-        else:
-            # Vanilla Sampling   
-            total_batch_list, total_episode_rewards, total_episode_lengths, total_success, total_traj_uid, totoal_tool_callings, total_final_obs = \
-                self.vanilla_multi_turn_loop(
-                gen_batch=gen_batch,
-                actor_rollout_wg=actor_rollout_wg,
-                envs=envs,
-            )
-        assert len(total_batch_list) == len(total_episode_rewards)
-        assert len(total_batch_list) == len(total_episode_lengths)
-        assert len(total_batch_list) == len(total_traj_uid)
-        assert len(total_batch_list) == len(totoal_tool_callings)
-        
 
-        # Create trajectory data
-        gen_batch_output: DataProto = self.gather_rollout_data(
-            total_batch_list=total_batch_list,
-            episode_rewards=total_episode_rewards,
-            episode_lengths=total_episode_lengths,
-            success=total_success,
-            traj_uid=total_traj_uid,
-            tool_callings=totoal_tool_callings,
-            final_obs=total_final_obs,
-        )
-        
-        return gen_batch_output
+        def generate():
+            return self.vanilla_multi_turn_loop(gen_batch=gen_batch, actor_rollout_wg=actor_rollout_wg, envs=envs)
+
+        if is_train and self.config.algorithm.filter_groups.enable:
+            rollouts, metrics = collect_dynamic_rollouts(
+                generate,
+                num_groups=self.config.data.train_batch_size,
+                group_size=self.config.env.rollout.n,
+                max_batches=self.config.algorithm.filter_groups.max_num_gen_batches,
+            )
+            output = self.gather_rollout_data(*rollouts)
+            output.meta_info["sampling_metrics"] = metrics
+            return output
+
+        return self.gather_rollout_data(*generate())

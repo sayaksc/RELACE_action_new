@@ -1250,6 +1250,17 @@ class RayPPOTrainer:
                 print(f"WARNING (Hindsight): Could not find '{task_prefix}' in the prompt. Hindsight relabeling failed.")
                 
             return new_prompt
+        elif template_name == "sciworld":
+            # Same relabeling as ALFWorld: only the task line changes, the target is the final environment state.
+            hindsight_instruction = action_probes.GOALS["sciworld"] + final_obs
+            new_prompt = re.sub(
+                r"(Your task is to:\s*)(.*?)(\n)",
+                lambda match: f"Your task is to: {hindsight_instruction}{match.group(3)}",
+                prompt_text, count=1,
+            )
+            if new_prompt == prompt_text:
+                print("WARNING (Hindsight): Could not find 'Your task is to:' in the prompt. Hindsight relabeling failed.")
+            return new_prompt
 
         raise ValueError(f"Unsupported RELACE hindsight_template: {template_name}")
 
@@ -1355,12 +1366,13 @@ class RayPPOTrainer:
             ])
 
         probabilities = torch.full((len(batch), 2), torch.nan)
+        metrics = {}
         if batch.batch["position_ids"].dim() == 2:
-            action_probes.probe_probabilities(
+            metrics = action_probes.probe_metrics(*action_probes.probe_probabilities(
                 batch.non_tensor_batch, probabilities, self.tokenizer, cfg.get("hindsight_template", "webshop_result"),
                 self.config.data.max_prompt_length, self.config.data.max_response_length,
                 self.config.data.get("apply_chat_template_kwargs", {}), score,
-            )
+            ))
         fallback = (~probabilities.isfinite().all(dim=1)).nonzero(as_tuple=True)[0]
         probabilities = probabilities.pow(1 / temp)
         if len(fallback):
@@ -1372,6 +1384,7 @@ class RayPPOTrainer:
                 ).to(probabilities)
         batch.batch["relace_original_probability"] = probabilities[:, 0]
         batch.batch["relace_hindsight_probability"] = probabilities[:, 1]
+        return metrics
 
     def fit(self):
         """
@@ -1485,6 +1498,7 @@ class RayPPOTrainer:
 
                     del batch
                     batch = gen_batch_output
+                    metrics.update(batch.meta_info.pop("sampling_metrics", {}))
                     
                     if self.config.algorithm.adv_estimator == AdvantageEstimator.GiGPO:
                         step_rewards_tensor = core_gigpo.compute_step_discounted_returns(
@@ -1530,7 +1544,7 @@ class RayPPOTrainer:
                                 batch = batch.union(old_log_prob)
 
                         with _timer("hindsight_log_prob", timing_raw):
-                            self._score_relace_actions(batch)
+                            metrics.update(self._score_relace_actions(batch))
                         metrics["relace/hindsight_log_prob_seconds"] = timing_raw.get("hindsight_log_prob", 0.0)
 
                     with _timer("adv", timing_raw):
