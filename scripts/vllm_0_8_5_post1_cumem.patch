@@ -1,0 +1,74 @@
+--- a/cumem_allocator.cpp
++++ b/cumem_allocator.cpp
+@@ -92,4 +92,7 @@
+   }
+   CUDA_CHECK(cuMemRelease(*p_memHandle));
++  if (error_code == 0) {
++    *p_memHandle = 0;  // The address remains reserved while the engine sleeps.
++  }
+   if (error_code != 0) {
+     return;
+@@ -229,5 +232,8 @@
+   CUmemGenericAllocationHandle* p_memHandle =
+       (CUmemGenericAllocationHandle*)recv_p_memHandle;
+-  unmap_and_release(device, size, d_mem, p_memHandle);
++  // If shutdown occurs during sleep, the backing allocation was already released.
++  if (*p_memHandle != 0) {
++    unmap_and_release(device, size, d_mem, p_memHandle);
++  }
+ 
+   // free address and the handle
+@@ -262,5 +268,6 @@
+   g_python_free_callback = free_callback;
+ 
+-  Py_RETURN_NONE;
++  Py_IncRef(Py_None);
++  return Py_None;
+ }
+ 
+@@ -292,5 +299,6 @@
+   }
+ 
+-  Py_RETURN_NONE;
++  Py_IncRef(Py_None);
++  return Py_None;
+ }
+ 
+@@ -322,5 +330,6 @@
+   }
+ 
+-  Py_RETURN_NONE;
++  Py_IncRef(Py_None);
++  return Py_None;
+ }
+ 
+--- a/vllm/device_allocator/cumem.py
++++ b/vllm/device_allocator/cumem.py
+@@ -8,4 +8,5 @@
+ # not sure why, they are created from a different context.
+ # the only successful approach is to call cuda driver API in C.
++import atexit
+ import dataclasses
+ import gc
+@@ -153,4 +154,13 @@
+         self.allocator_and_pools: Dict[str, Any] = {}
+ 
++        self._callbacks = (self.python_malloc_callback, self.python_free_callback)
++        atexit.register(self._release_pools)
++
++    def _release_pools(self):
++        # PyTorch's MemPool only borrows its allocator. Destroy the pools first.
++        owners = [owner for _, owner in self.allocator_and_pools.values()]
++        self.allocator_and_pools.clear()
++        del owners
++
+     def python_malloc_callback(self, allocation_handle: HandleType) -> None:
+         """
+@@ -249,6 +259,5 @@
+         old_tag = self.current_tag
+         self.current_tag = tag
+-        with use_memory_pool_with_allocator(self.python_malloc_callback,
+-                                            self.python_free_callback) as data:
++        with use_memory_pool_with_allocator(*self._callbacks) as data:
+             # start to hit another PyTorch bug in PyTorch 2.6,
+             # possibly because of gc-related issue w.r.t. the allocator and
