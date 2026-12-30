@@ -83,6 +83,21 @@ The helper installs WebShop-specific runtime dependencies, downloads the 1,000-p
 
 The supplied launcher uses `env.webshop.use_small=True`, matching the catalog prepared by this helper. Downloaded datasets and indexes are not included in the repository. Set `JAVA_HOME` to your Java 11 installation if Pyserini cannot locate the JVM.
 
+#### Long WebShop runs with vLLM 0.8.5.post1
+
+For the older Python 3.10 training stack, some vLLM wheels lose a reference to `None` on each CUDA mapping and unmapping call. Repeated sleep and wake cycles can abort the worker with `none_dealloc`. The following optional setup applies the [reference counting fix](https://github.com/vllm-project/vllm/pull/49950) to the allocator from that exact release. Run it once with the Conda Python that has vLLM 0.8.5.post1 installed.
+
+```bash
+python scripts/setup_webshop_vllm.py
+CUDA_VISIBLE_DEVICES=0 .venv/webshop/bin/python scripts/check_vllm_cumem.py --gpu
+```
+
+The setup needs `patch`, a C++17 compiler, Python and CUDA headers, and the CUDA driver library. It verifies the source checksum and builds the allocator in a private vLLM copy under `.venv/webshop`. The [patch](scripts/vllm_0_8_5_post1_cumem.patch) also keeps callbacks and allocator owners alive through [pool teardown](https://docs.vllm.ai/en/stable/api/vllm/device_allocator/cumem/) and skips a second release of sleeping allocations. Other packages come from the base environment.
+
+For an offline build, pass `--source /path/to/cumem_allocator.cpp` from the matching release. The GPU check uses the device you select and runs without a training job.
+
+`run_webshop.sh` prefers this environment when present. An explicit `PYTHON_BIN` takes priority, so remove any assignment to the original interpreter in custom launchers or set `PYTHON_BIN="$PWD/.venv/webshop/bin/python"` from the repository root. Use a fresh experiment name and output directory to keep earlier results separate.
+
 ### ScienceWorld
 
 ```bash
