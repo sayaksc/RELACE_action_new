@@ -37,21 +37,24 @@ case "$dynamic" in
   0|[Ff][Aa][Ll][Ss][Ee]) dynamic=False; sampling_suffix= ;;
   *) echo 'RELACE_DYNAMIC_SAMPLING must be True or False' >&2; exit 2 ;;
 esac
-EXPERIMENT_NAME=${EXPERIMENT_NAME:-relace_${environment}_${MODEL_PATH##*/}${RELACE_GAMMA:+_gamma${RELACE_GAMMA}}${sampling_suffix}_seed${SEED}}
+ADV_ESTIMATOR=${ADV_ESTIMATOR:-relace}
+EXPERIMENT_NAME=${EXPERIMENT_NAME:-${ADV_ESTIMATOR}_${environment}_${MODEL_PATH##*/}${RELACE_GAMMA:+_gamma${RELACE_GAMMA}}${sampling_suffix}_seed${SEED}}
 OUTPUT_DIR=${OUTPUT_DIR:-${PROJECT_DIR}/outputs/${EXPERIMENT_NAME}}
-LOGGER=${LOGGER:-console}
+LOGGER=${LOGGER:-wandb}
 mini_batch=64
 if [[ "$environment" == webshop && "$MODEL_PATH" == *7B* ]]; then mini_batch=128; fi
 
-# Preserve externally supplied credentials; never put them in a command or log.
 case "$LOGGER" in
   console) loggers='[console]' ;;
-  wandb) : "${WANDB_API_KEY:?Set WANDB_API_KEY in your environment for W&B logging}"; loggers='[console,wandb]' ;;
+  wandb)
+    loggers='[console,wandb]'
+    export WANDB_DIR=${WANDB_DIR:-$OUTPUT_DIR}
+    ;;
   *) echo 'LOGGER must be console or wandb' >&2; exit 2 ;;
 esac
 cd "$PROJECT_DIR"
 cmd=("$PYTHON_BIN" "${PROJECT_DIR}/examples/relace_trainer/run_main_ppo_patched.py"
-  algorithm.adv_estimator=relace
+  "algorithm.adv_estimator=${ADV_ESTIMATOR}"
   "data.train_files=${DATA_DIR}/text/train.parquet"
   "data.val_files=${DATA_DIR}/text/test.parquet"
   "data.train_batch_size=${TRAIN_BATCH_SIZE}" "data.val_batch_size=${VAL_BATCH_SIZE}"
@@ -89,7 +92,9 @@ cmd=("$PYTHON_BIN" "${PROJECT_DIR}/examples/relace_trainer/run_main_ppo_patched.
   "env.resources_per_worker.num_cpus=${CPUS_PER_ENV:-0.1}"
   trainer.critic_warmup=0 "trainer.logger=${loggers}" trainer.project_name=relace
   "trainer.experiment_name=${EXPERIMENT_NAME}" "trainer.n_gpus_per_node=${NUM_GPUS}" trainer.nnodes=1
-  trainer.save_freq=50 trainer.test_freq=5 "trainer.default_local_dir=${OUTPUT_DIR}"
+  trainer.save_freq=-1 trainer.resume_mode=disable trainer.test_freq=5 "trainer.default_local_dir=${OUTPUT_DIR}"
+  trainer.rollout_data_dir=null trainer.validation_data_dir=null trainer.failure_file_dir=null
+  trainer.log_val_generations=0 trainer.val_reward_num_examine=0
   "trainer.total_epochs=${TOTAL_EPOCHS:-250}" trainer.val_before_train=True
   "hydra.run.dir=${OUTPUT_DIR}/hydra" "hydra.sweep.dir=${OUTPUT_DIR}/hydra" "$@")
 

@@ -12,8 +12,8 @@ RELACE is a critic-free reinforcement-learning method for multi-turn language ag
 
 For each task, RELACE samples a group of trajectories. After termination:
 
-1. The frozen behavior policy scores each executed action under its original context and an outcome-augmented context using teacher forcing.
-2. The ratio of the two length-normalized likelihood scores is normalized within its trajectory and clipped.
+1. The frozen behavior policy scores each executed action under its original context and an outcome-augmented context. The default `relace` uses matched multiple-choice probes when available and falls back to teacher forcing on the sampled response. `relace_old` always uses teacher forcing on the sampled response.
+2. The ratio of the two likelihood scores is normalized within its trajectory and clipped.
 3. This retrospective factor reweights the discounted task return. Optional adjacent-step smoothing stabilizes the resulting targets.
 4. Weighted targets are compared within state-matched groups to form local advantages. A success-protecting mask suppresses negative local corrections on successful trajectories.
 5. The local signal is added to the episode-level relative advantage for the policy update.
@@ -35,9 +35,9 @@ These are manuscript results, not results produced by the repository's smoke tes
 
 ## Installation
 
-Training requires Linux, NVIDIA GPUs, a CUDA-compatible driver/toolkit, and Python 3.10 or newer. The launchers default to one node with eight GPUs. The manuscript's timing experiment used eight H100 80 GB GPUs; memory requirements depend on model size, sequence length, and batching.
+Training requires Linux, NVIDIA GPUs, a CUDA-compatible driver/toolkit, and Python 3.10 or newer. WebShop defaults to eight GPUs. ALFWorld uses the GPUs assigned in `CUDA_VISIBLE_DEVICES` or selects two idle GPUs on the shared host. The manuscript's timing experiment used eight H100 80 GB GPUs.
 
-From the repository root, create and activate a dedicated environment:
+If you already have a working WebShop training environment, skip to [ALFWorld](#alfworld). For a new training environment, run the following from the repository root.
 
 ```bash
 conda create -n relace python=3.10 -y
@@ -52,12 +52,23 @@ The requirements select vLLM 0.11.0 with PyTorch 2.8.0 and torchvision 0.23.0, f
 
 ### ALFWorld
 
+The launcher prepares the text-based `alfworld/AlfredTWEnv` automatically. To prepare it without starting Ray or training, run
+
 ```bash
-python -m pip install alfworld==0.4.2
-alfworld-download -f
+bash examples/relace_trainer/run_alfworld.sh --setup-only
 ```
 
-ALFWorld uses its default cache directory unless `ALFWORLD_DATA` is set. If you choose another location, set it before both downloading and training. The launcher uses the text-based `alfworld/AlfredTWEnv` environment.
+Set `PYTHON_BIN` to select a training interpreter. By default the launcher uses `.venv/alfworld/bin/python` when available, then the active Python, with a fallback to the shared host's `dense_rl` Conda environment if the active Python lacks vLLM. To isolate new packages while sharing the active Conda environment's training stack, run `python -m venv --system-site-packages .venv/alfworld` once before setup.
+
+Setup installs only missing ALFWorld dependencies in the selected interpreter. It checks `$ALFWORLD_DATA` (default `~/.cache/alfworld`) for trajectories and TextWorld games in the training, seen validation, and unseen validation splits. Existing files are preserved. A populated cache requires no downloads.
+
+To choose specific GPUs, run
+
+```bash
+CUDA_VISIBLE_DEVICES=0,1 bash examples/relace_trainer/run_alfworld.sh
+```
+
+With no GPU assignment, ALFWorld selects the first `NUM_GPUS` devices with less than 512 MiB in use and stops if too few are available. Set `RAY_NUM_CPUS` to change the local Ray CPU count (default 80).
 
 ### WebShop
 
@@ -107,7 +118,7 @@ OUTPUT_DIR="$PWD/outputs/relace_webshop_seed1" \
 bash examples/relace_trainer/run_webshop.sh
 ```
 
-Use `DATA_DIR`, `EXPERIMENT_NAME`, `TRAIN_BATCH_SIZE`, `VAL_BATCH_SIZE`, `GROUP_SIZE`, `PPO_MINI_BATCH_SIZE`, `PPO_MICRO_BATCH_SIZE`, and `GPU_MEMORY_UTILIZATION` to adjust storage and resource settings. If reducing GPU count, adjust batching and memory settings together; the default profile targets eight GPUs.
+Use `DATA_DIR`, `EXPERIMENT_NAME`, `TRAIN_BATCH_SIZE`, `VAL_BATCH_SIZE`, `GROUP_SIZE`, `PPO_MINI_BATCH_SIZE`, `PPO_MICRO_BATCH_SIZE`, and `GPU_MEMORY_UTILIZATION` to adjust storage and resource settings. If reducing GPU count, adjust batching and memory settings together.
 
 Additional arguments are Hydra overrides and take precedence over the launch defaults:
 
@@ -123,7 +134,7 @@ To inspect the command without preparing data or starting training:
 DRY_RUN=1 bash examples/relace_trainer/run_alfworld.sh
 ```
 
-Logging defaults to the console. To enable Weights & Biases, supply `WANDB_API_KEY` through your environment and set `LOGGER=wandb`. No API keys are stored in the repository or required for console logging.
+Runs log to Weights & Biases and the console by default. Set `WANDB_API_KEY`, keep your key in `~/.wandb_key`, or use a saved W&B login. Set `LOGGER=console` for a console-only launch.
 
 ### Dynamic sampling
 
@@ -144,7 +155,16 @@ The trainer logs `sampling/num_gen_batches`, `sampling/generated_groups`, and `s
 
 ## Configuration
 
-Select RELACE with `algorithm.adv_estimator=relace`. Its settings live under `algorithm.relace` in [ppo_trainer.yaml](verl/trainer/config/ppo_trainer.yaml). The launchers set the following defaults from Appendix C:
+The default estimator is `algorithm.adv_estimator=relace`. Select `algorithm.adv_estimator=relace_old` for the [original RELACE implementation](https://github.com/sayaksc/RELACE/tree/30b89ffb3a504144c47169656605e4fd0c7fa2dd). It computes length-normalized probabilities over the masked response tokens and uses `p_hindsight / (p_original + epsilon)` before trajectory normalization.
+
+Set `ADV_ESTIMATOR` in either launcher to include the estimator in the default experiment name and output directory.
+
+```bash
+ADV_ESTIMATOR=relace_old bash examples/relace_trainer/run_alfworld.sh
+ADV_ESTIMATOR=relace_old bash examples/relace_trainer/run_webshop.sh
+```
+
+Both estimators share `algorithm.relace` in [ppo_trainer.yaml](verl/trainer/config/ppo_trainer.yaml). The launchers set the following defaults from Appendix C:
 
 | Setting | Default |
 |---|---|
@@ -197,7 +217,7 @@ agent_system/                   Environment adapters, memory, and rollouts
 verl/                           Training framework and workers
   trainer/dataset.py            Shared dataset/sampler construction
 gigpo/                          Reused grouping and normalization utilities
-scripts/                        WebShop setup and checkpoint export
+scripts/                        ALFWorld and WebShop setup, checkpoint export
 tests/                          Focused RELACE and launcher checks
 ```
 

@@ -185,9 +185,10 @@ class TrajectoryCollector:
             'data_source': data_source
         })
 
-        if self.config.algorithm.adv_estimator == "relace":
+        estimator = self.config.algorithm.adv_estimator
+        if estimator in ("relace", "relace_old"):
             row_dict['prompt_text'] = raw_prompt
-            if 'probe_history' in obs:
+            if estimator == "relace" and 'probe_history' in obs:
                 row_dict['probe_history'] = obs['probe_history'][item]
                 row_dict['probe_task'] = obs['task'][item]
                 if 'probe_observation' in obs:
@@ -456,6 +457,11 @@ class TrajectoryCollector:
             batch.non_tensor_batch['t'] = np.full(batch_size, _step + 1, dtype=np.int32)
 
             next_obs_texts = next_obs.get('text', None)
+            if (self.config.algorithm.adv_estimator == "relace"
+                    and self.config.algorithm.get("relace", {}).get("hindsight_template") == "alfworld"):
+                # The rendered ALFWorld prompt repeats the task and recent actions.
+                # Use the game feedback as the target for hindsight scoring.
+                next_obs_texts = next_obs_
             if next_obs_texts is not None:
                 final_state_mask = np.logical_and(active_masks, dones)
                 if _step == self.config.env.max_steps - 1:

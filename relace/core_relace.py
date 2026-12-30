@@ -292,6 +292,7 @@ def compute_relace_advantage(
     enable_similarity: bool = True,
     similarity_thresh: float = 0.95,
     no_harm: bool = True,
+    legacy_ratio: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, float]]:
     """
     Compute RELACE token-level advantages.
@@ -299,6 +300,7 @@ def compute_relace_advantage(
     Args follow the GiGPO row protocol. `timestep` is one-based (`t=1..T`).
     The two likelihood inputs accept either sampled-token log probabilities
     aligned to `response_mask` or one already sharpened probability per row.
+    `legacy_ratio` adds epsilon to the action likelihood as in the original RELACE release.
     """
     if mode == "mean_std_norm":
         remove_std = False
@@ -347,21 +349,16 @@ def compute_relace_advantage(
         raise ValueError("RELACE requires action_log_probs (log pi(a | X_t)) to form rho.")
     pi_act = _compute_hindsight_probability(action_log_probs, response_mask, temp=temp)
 
-    # rho = torch.clamp(pi_hind / (pi_act + epsilon), min=clip_min, max=clip_max)
-    # Averaged rho over trajectory
-
-    # pi_act = (pi_hind) / (pi_act+epsilon)
-    pi_act = (pi_hind) / (pi_act)
-    # pi_act = torch.clamp(pi_act, min=clip_min, max=clip_max)
-    pi_hca = torch.empty_like(pi_act)
+    ratio = pi_hind / (pi_act + epsilon if legacy_ratio else pi_act)
+    trajectory_mean = torch.empty_like(ratio)
 
     for traj_uid in np.unique(traj_index):
         locs = np.where(traj_index == traj_uid)[0]
         locs_t = torch.as_tensor(locs, device=pi_hind.device, dtype=torch.long)
-        pi_hca[locs_t] = pi_act[locs_t].mean()
+        trajectory_mean[locs_t] = ratio[locs_t].mean()
 
 
-    rho = torch.clamp(pi_act/(pi_hca+epsilon), min=clip_min, max=clip_max)
+    rho = torch.clamp(ratio / (trajectory_mean + epsilon), min=clip_min, max=clip_max)
 
 
 
