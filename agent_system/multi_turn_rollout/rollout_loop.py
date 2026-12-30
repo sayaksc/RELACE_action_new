@@ -26,6 +26,25 @@ from agent_system.environments import EnvironmentManagerBase
 from typing import List, Dict
 from verl.protocol import pad_dataproto_to_divisor, unpad_dataproto
 
+
+def _compact_rollout_tensors(trajectories: list[list[dict]], generated_count: int) -> None:
+    """Release tensor storage for rejected groups and steps after termination."""
+    # The collector appends one row per environment on every turn. Rows from
+    # to_list_of_dict are views into that turn's full batch, even after filtering.
+    for rows in zip(*trajectories, strict=True):
+        if len(rows) == generated_count and all(row["active_masks"] for row in rows):
+            continue
+        for row in rows:
+            for key, value in list(row.items()):
+                if not isinstance(value, torch.Tensor):
+                    continue
+                if row["active_masks"]:
+                    row[key] = value.detach().clone()
+                else:
+                    # Keep the mask and trajectory ID for gather_rollout_data.
+                    del row[key]
+
+
 class TrajectoryCollector:
     def __init__(self, config, tokenizer: PreTrainedTokenizer, processor=None):
         """
@@ -528,6 +547,7 @@ class TrajectoryCollector:
                 actor_rollout_wg=actor_rollout_wg,
                 envs=envs,
             )
+            generated_count = len(batch_list)
             batch_list, episode_rewards, episode_lengths, success, traj_uid, tool_callings, final_obs = filter_group_data(
                 batch_list=batch_list,
                 episode_rewards=episode_rewards,
@@ -539,7 +559,8 @@ class TrajectoryCollector:
                 last_try=(try_count == max_try_count),
                 final_obs=final_obs,
             )
-            
+            _compact_rollout_tensors(batch_list, generated_count)
+
             total_batch_list += batch_list
             total_episode_rewards.append(episode_rewards)
             total_episode_lengths.append(episode_lengths)
