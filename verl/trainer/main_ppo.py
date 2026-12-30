@@ -25,6 +25,7 @@ from verl.trainer.ppo.ray_trainer import RayPPOTrainer
 from verl.trainer.dataset import create_rl_dataset, create_rl_sampler
 from verl.trainer.ppo.reward import load_reward_manager
 from verl.trainer.constants_ppo import get_ppo_ray_runtime_env
+from verl.utils.tracking import finish_wandb_on_exit
 
 
 @hydra.main(config_path="config", config_name="ppo_trainer", version_base=None)
@@ -188,7 +189,8 @@ class TaskRunner:
             val_envs=val_envs,
         )
         trainer.init_workers()
-        trainer.fit()
+        with finish_wandb_on_exit():
+            trainer.fit()
 
 
 if __name__ == "__main__":

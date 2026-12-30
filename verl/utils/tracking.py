@@ -16,11 +16,35 @@ A unified tracking interface that supports logging data to different backend
 """
 
 import dataclasses
+import logging
 import os
+import sys
+from contextlib import contextmanager
 from enum import Enum
 from functools import partial
 from pathlib import Path
 from typing import Any, Dict, List, Union
+
+
+@contextmanager
+def finish_wandb_on_exit():
+    """Flush the run started by training before Ray can terminate the worker."""
+    # Tracking imports W&B lazily. Leave other backends and caller-owned runs alone.
+    previous_run = getattr(sys.modules.get("wandb"), "run", None)
+    exit_code = 1
+    try:
+        yield
+        exit_code = 0
+    finally:
+        wandb = sys.modules.get("wandb")
+        run = getattr(wandb, "run", None)
+        if run is not None and run is not previous_run:
+            try:
+                wandb.finish(exit_code=exit_code)
+            except Exception:
+                if exit_code == 0:
+                    raise
+                logging.exception("W&B cleanup failed while handling a training error")
 
 
 class Tracking:
@@ -129,8 +153,6 @@ class Tracking:
                 logger_instance.log(data=data, step=step)
 
     def __del__(self):
-        if "wandb" in self.logger:
-            self.logger["wandb"].finish(exit_code=0)
         if "swanlab" in self.logger:
             self.logger["swanlab"].finish()
         if "vemlp_wandb" in self.logger:
