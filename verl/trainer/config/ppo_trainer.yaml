@@ -326,5 +326,7 @@ env:
     use_small: True
     human_goals: False
   sciworld:
-    split: L0 # L0: dev variations of the training tasks, L1: their test variations, L2: unseen tasks
+    split: L0 # L0/L1 share training tasks. L2 holds out 10 task types for the final test.
+    eval_per_task: 4
+    eval_seed: 0 # Independent of the training seed
     simplifications_preset: easy

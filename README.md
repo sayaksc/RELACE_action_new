@@ -105,7 +105,11 @@ python -m pip install scienceworld==1.2.3
 conda install -c conda-forge openjdk=11 -y
 ```
 
-Each environment runs its own JVM; the default profile needs about 100 GB of RAM for them. Splits, rewards and metrics are described in the [ScienceWorld notes](agent_system/environments/env_package/sciworld/README.md).
+Each environment runs its own JVM. The default profile needs about 100 GB of RAM for them.
+ScienceWorld gives a reward of 1 only for a final score of 100. All other steps earn 0.
+ScienceWorld validates on four fixed episodes per task before training and every five steps, then runs
+a separate held-out test at the final step. The [ScienceWorld notes](agent_system/environments/env_package/sciworld/README.md)
+describe the 113 distinct validation examples, 116 distinct test examples and how to reduce worker memory.
 
 ## Train RELACE
 
@@ -160,7 +164,7 @@ RELACE_DYNAMIC_SAMPLING=True bash examples/relace_trainer/run_webshop.sh
 RELACE_DYNAMIC_SAMPLING=True RELACE_MAX_NUM_GEN_BATCHES=4 bash examples/relace_trainer/run_alfworld.sh
 ```
 
-The [sampler](agent_system/dynamic_sampling.py) compares total environment rewards within each task before RELACE scores the actions. It keeps the entire group if any two returns differ. The supplied text environments reward a win with 10 and a loss with 0, so a qualifying group contains both wins and losses. [WebShop](agent_system/environments/env_package/webshop/envs.py) reports partial scores separately. Two different partial scores both count as losses. Equal returns give no episode-level contrast, though successful trajectories can still carry local credit.
+The [sampler](agent_system/dynamic_sampling.py) compares total environment rewards within each task before RELACE scores the actions. It keeps the entire group if any two returns differ. A win earns 1 in ScienceWorld and 10 in ALFWorld and WebShop. All losses earn 0, so a qualifying group contains both wins and losses. ScienceWorld and [WebShop](agent_system/environments/env_package/webshop/envs.py) report partial scores separately. Two different partial scores both count as losses. Equal returns give no episode-level contrast, though successful trajectories can still carry local credit.
 
 Each attempt resets the full batch of environments. By default, it generates 16 groups of 8 trajectories. The sampler accumulates qualifying groups across attempts until it has at least 16. For example, if 10 groups qualify on the first attempt and 9 on the second, all 19 groups train together. If the sampler reaches the attempt limit, it adds the entire final batch, including all-success and all-failure groups. Validation always uses one ordinary pass.
 
@@ -184,7 +188,7 @@ Both estimators share `algorithm.relace` in [ppo_trainer.yaml](verl/trainer/conf
 | Setting | Default |
 |---|---|
 | Training tasks / rollouts per task | 16 / 8 |
-| Validation batch size | 128 |
+| Validation batch size | 116 for ScienceWorld, 128 otherwise |
 | Actor learning rate | `1e-6` |
 | Actor KL coefficient | `0.01` |
 | KL shaping of environment reward | Disabled |
@@ -196,13 +200,13 @@ Both estimators share `algorithm.relace` in [ppo_trainer.yaml](verl/trainer/conf
 | Success protection `no_harm` | Enabled |
 | State similarity threshold | `0.95` |
 | PPO mini-batch size | 64; 128 for WebShop 7B |
-| Rollout / validation temperature | `1.0` / `0.4` |
+| Rollout / validation temperature | `1.0` / `0.4` (greedy validation for ScienceWorld) |
 | Episode limit | ALFWorld: 50; WebShop: 15; ScienceWorld: 30 |
 | Validation frequency | Every 5 training steps |
 
 The score temperature is distinct from the generation temperature. State grouping is configured through `algorithm.gigpo.enable_similarity`, `algorithm.gigpo.similarity_thresh`, and `algorithm.gigpo.mode` because RELACE reuses GiGPO's grouping utilities.
 
-ScienceWorld states have hundreds of valid commands (median about 200, maximum about 2,800), so `run_sciworld.sh` differs from the other environments in two ways. The action probes use only answer labels that are a single token (1,544 for Qwen2.5), which keeps scoring to one forward pass per prompt. The log-prob micro-batch is 4 because the probe prompts are long. Steps whose menu has more commands than labels, or whose probe prompt exceeds `data.max_prompt_length`, use sequence scoring instead: about 16% of states at 8,192 tokens and 2% at 16,384. The `relace/probe_*` metrics report how many steps were scored each way and why.
+ScienceWorld states have hundreds of valid commands (median about 200, maximum about 2,800). The action probes use only answer labels that are a single token (1,544 for Qwen2.5), which keeps scoring to one forward pass per prompt. The log-prob micro-batch is 4 because the probe prompts are long. Steps whose menu has more commands than labels, or whose probe prompt exceeds `data.max_prompt_length`, use sequence scoring instead: about 16% of states at 8,192 tokens and 2% at 16,384. The `relace/probe_*` metrics report how many steps were scored each way and why.
 
 The launcher chooses the `alfworld`, `webshop` or `sciworld` hindsight template automatically. `RELACE_TEMP`, `RELACE_CLIP_MIN`, `RELACE_CLIP_MAX`, `RELACE_OMEGA`, `RELACE_GAMMA`, `RELACE_SMOOTH`, `RELACE_ALPHA`, `RELACE_NO_HARM`, and `RELACE_HINDSIGHT_TEMPLATE` override the corresponding settings. `RELACE_GAMMA` sets both the algorithm discount and the RELACE discount.
 

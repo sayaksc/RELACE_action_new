@@ -6,12 +6,17 @@ environment=${1:?Usage: run.sh alfworld|webshop|sciworld [vllm] [Hydra overrides
 shift
 ENGINE=vllm
 log_prob_micro_batch=16
+val_batch_default=128
+val_temperature=0.4
+val_sample=True
 if [[ ${1:-} == vllm ]]; then shift; fi
 case "$environment" in
   alfworld) env_name=alfworld/AlfredTWEnv; max_steps=50; gpu_memory=0.3 ;;
   webshop) env_name=webshop; max_steps=15; gpu_memory=0.6 ;;
   # Action menus are long (mean 380 commands), so fewer probe prompts fit in one log-prob micro-batch.
-  sciworld) env_name=sciworld; max_steps=30; gpu_memory=0.6; log_prob_micro_batch=4 ;;
+  sciworld)
+    env_name=sciworld; max_steps=30; gpu_memory=0.6; log_prob_micro_batch=4
+    val_batch_default=116; val_temperature=0; val_sample=False ;;
   *) echo "Unsupported environment: $environment" >&2; exit 2 ;;
 esac
 
@@ -24,7 +29,7 @@ MODEL_PATH=${MODEL_PATH:-Qwen/Qwen2.5-1.5B-Instruct}
 SEED=${SEED:-0}
 NUM_GPUS=${NUM_GPUS:-8}
 TRAIN_BATCH_SIZE=${TRAIN_BATCH_SIZE:-16}
-VAL_BATCH_SIZE=${VAL_BATCH_SIZE:-128}
+VAL_BATCH_SIZE=${VAL_BATCH_SIZE:-$val_batch_default}
 GROUP_SIZE=${GROUP_SIZE:-8}
 DATA_DIR=${DATA_DIR:-${PROJECT_DIR}/data/relace}
 # Give dynamic runs a separate checkpoint directory, including when enabled via Hydra.
@@ -75,7 +80,7 @@ cmd=("$PYTHON_BIN" "${PROJECT_DIR}/examples/relace_trainer/run_main_ppo_patched.
   actor_rollout_ref.rollout.enable_chunked_prefill=False
   actor_rollout_ref.rollout.enforce_eager=True actor_rollout_ref.rollout.free_cache_engine=True
   actor_rollout_ref.rollout.temperature=1.0
-  actor_rollout_ref.rollout.val_kwargs.temperature=0.4 actor_rollout_ref.rollout.val_kwargs.do_sample=True
+  "actor_rollout_ref.rollout.val_kwargs.temperature=${val_temperature}" "actor_rollout_ref.rollout.val_kwargs.do_sample=${val_sample}"
   actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu=16 actor_rollout_ref.ref.fsdp_config.param_offload=False
   actor_rollout_ref.actor.use_invalid_action_penalty=False
   algorithm.use_kl_in_reward=False "algorithm.gamma=${RELACE_GAMMA:-0.6}"

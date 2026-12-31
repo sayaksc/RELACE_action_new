@@ -283,7 +283,7 @@ class TrajectoryCollector:
         for key, value in success.items():
             success_rate[key] = np.mean(value)
         
-        # ScienceWorld pays partial credit to failed episodes, so a positive return is not a success there.
+        # Use ScienceWorld's strict success flag for the graph target.
         solved = success['success_rate'] if 'sciworld' in str(self.config.env.get('env_name')).lower() else episode_rewards
 
         effective_batch = []
@@ -532,4 +532,9 @@ class TrajectoryCollector:
             output.meta_info["sampling_metrics"] = metrics
             return output
 
-        return self.gather_rollout_data(*generate())
+        rollouts = generate()
+        output = self.gather_rollout_data(*rollouts)
+        if not is_train:
+            # Keep individual episode results for evaluation across uneven worker batches.
+            output.meta_info["episode_metrics"] = rollouts.success
+        return output

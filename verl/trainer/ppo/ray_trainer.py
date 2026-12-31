@@ -858,7 +858,7 @@ class RayPPOTrainer:
             task_string = self._format_failure_task(batch, index)
             write_failures(success_score, failure_file_dir, model_name, task_string)
 
-    def _validate(self):
+    def _validate(self, *, final_test=False):
         reward_tensor_lst = []
         data_source_lst = []
         tool_calling_list = []
@@ -870,11 +870,19 @@ class RayPPOTrainer:
         sample_outputs = []
         sample_scores = []
 
-        for test_data in self.val_dataloader:
-            test_batch = DataProto.from_single_dict(test_data)
+        stage = "test" if final_test else "val"
+        evaluation = getattr(self.val_envs, "evaluation", None)
+        episode_metrics = []
+        batches = (DataProto.from_single_dict(data) for data in self.val_dataloader)
+        repeats = self.config.actor_rollout_ref.rollout.val_kwargs.n
+        if evaluation is not None:
+            if repeats != 1:
+                raise ValueError("Fixed ScienceWorld evaluation requires rollout.val_kwargs.n=1")
+            # ScienceWorld fills these placeholder rows with fixed task/variation pairs.
+            batches = evaluation.batches(next(batches), stage)
 
-            # repeat test batch
-            test_batch = test_batch.repeat(repeat_times=self.config.actor_rollout_ref.rollout.val_kwargs.n, interleave=True)
+        for test_batch in batches:
+            test_batch = test_batch.repeat(repeat_times=repeats, interleave=True)
 
             # we only do validation on rule-based rm
             if self.config.reward_model.enable and test_batch[0].non_tensor_batch["reward_model"]["style"] == "model":
@@ -925,6 +933,8 @@ class RayPPOTrainer:
                                                     is_train=False,
                                                     )
             print('validation generation end')
+            if evaluation is not None:
+                episode_metrics.append(test_output_gen_batch.meta_info.pop("episode_metrics"))
             self._write_validation_failures(test_output_gen_batch)
             del test_batch
             test_batch = test_output_gen_batch
@@ -945,6 +955,9 @@ class RayPPOTrainer:
             data_source_lst.append(test_batch.non_tensor_batch.get('data_source', ['unknown'] * reward_tensor.shape[0]))
             tool_calling_list.append(test_output_gen_batch.non_tensor_batch['tool_callings'])
             traj_uid_list.append(test_output_gen_batch.non_tensor_batch['traj_uid'])
+            if evaluation is not None:
+                # The fixed evaluator already retained one result per episode.
+                continue
             # success rate
             for k in test_batch.non_tensor_batch.keys():
                 if 'success_rate' in k:
@@ -961,11 +974,16 @@ class RayPPOTrainer:
         data_sources = np.concatenate(data_source_lst, axis=0)
         tool_callings = np.concatenate(tool_calling_list, axis=0)
         traj_uids = np.concatenate(traj_uid_list, axis=0)
-        success_rate = {k: np.mean(v) for k, v in success_rate_dict.items()}
+        _, unique_idx = np.unique(traj_uids, return_index=True)
+        if evaluation is not None:
+            success_rate = evaluation.metrics(stage, episode_metrics)
+        else:
+            success_rate = {k: np.mean(v) for k, v in success_rate_dict.items()}
 
-        # evaluate test_score based on data source
+        # EpisodeRewardManager repeats the episode return on every active step.
+        # For fixed evaluation, give each of the four attempts the same weight.
         data_source_reward = {}
-        for i in range(reward_tensor.shape[0]):
+        for i in (unique_idx if evaluation is not None else range(reward_tensor.shape[0])):
             data_source = data_sources[i]
             if data_source not in data_source_reward:
                 data_source_reward[data_source] = []
@@ -974,7 +992,6 @@ class RayPPOTrainer:
         # evaluate tool call based on data source
         # the values in tool_callings represent the tool call count for each trajectory; however, since the batch is expanded by step, we only need to take one value for each unique trajectories.
         data_source_tool_calling = {}
-        unique_traj_uid, unique_idx = np.unique(traj_uids, return_index=True)
         unique_data_sources = data_sources[unique_idx]
         unique_tool_callings = tool_callings[unique_idx]
 
@@ -986,15 +1003,15 @@ class RayPPOTrainer:
 
         metric_dict = {}
         for data_source, rewards in data_source_reward.items():
-            metric_dict[f'val/{data_source}/test_score'] = np.mean(rewards)
+            metric_dict[f'{stage}/{data_source}/test_score'] = np.mean(rewards)
 
         for data_source, tool_calls in data_source_tool_calling.items():
-            metric_dict[f'val/{data_source}/tool_call_count/mean'] = np.mean(tool_calls)
+            metric_dict[f'{stage}/{data_source}/tool_call_count/mean'] = np.mean(tool_calls)
             # metric_dict[f'val/{data_source}/tool_call_count/max'] = np.max(tool_calls)
             # metric_dict[f'val/{data_source}/tool_call_count/min'] = np.min(tool_calls)
 
         for k, v in success_rate.items():
-            metric_dict[f'val/{k}'] = v
+            metric_dict[f'{stage}/{k}'] = v
 
         return metric_dict
 
@@ -1426,6 +1443,10 @@ class RayPPOTrainer:
         # load checkpoint before doing anything
         self._load_checkpoint()
 
+        evaluation = getattr(self.val_envs, "evaluation", None)
+        if evaluation is not None:
+            evaluation.save(self.config.trainer.default_local_dir)
+
         # perform validation before training
         # currently, we only support validation using the reward_function.
         if self.val_reward_fn is not None and self.config.trainer.get("val_before_train", True):
@@ -1703,6 +1724,8 @@ class RayPPOTrainer:
                         with _timer("testing", timing_raw):
                             val_metrics: dict = self._validate()
                             if is_last_step:
+                                if evaluation is not None:
+                                    val_metrics.update(self._validate(final_test=True))
                                 last_val_metrics = val_metrics
                         metrics.update(val_metrics)
 

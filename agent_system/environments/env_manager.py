@@ -388,6 +388,7 @@ def make_envs(config):
         env_kwargs = {
                     'max_steps': config.env.max_steps,
                     'simplifications_preset': config.env.sciworld.simplifications_preset,
+                    'sciworld': config.env.sciworld,
                     'variations': load_variations(config.env.sciworld.split),
                     }
         _envs = build_sciworld_envs(seed=config.env.seed, env_num=config.data.train_batch_size, group_n=group_n, is_train=True, env_kwargs=env_kwargs, resources_per_worker=resources_per_worker)

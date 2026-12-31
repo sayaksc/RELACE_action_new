@@ -16,27 +16,19 @@
 # Adapted from BEACON (https://github.com/ZJU-REAL/BEACON, commit c88af45, Apache-2.0). Rewards, success and
 # termination are defined differently here, see README.md in this directory.
 
-import json
 import os
 
 import numpy as np
 import ray
 
-
-def load_variations(split: str) -> dict:
-    """{'train': [[task index, variation], ...], 'test': [...]} for split L0, L1 or L2."""
-    path = os.path.join(os.path.dirname(__file__), 'variations_idx', f'{split}_idx.json')
-    if not os.path.isfile(path):
-        raise ValueError(f"Unknown env.sciworld.split: {split!r}; use L0, L1 or L2")
-    with open(path) as f:
-        return json.load(f)
+from .evaluation import SciWorldEvaluation
+from .evaluation import load_variations as load_variations  # Retain the original public import path.
 
 
 def terminal_outcome(raw_score, episode_ended: bool):
-    """(task reward, success). The reward is paid only when the episode ends; success needs the full score."""
-    if not episode_ended:
-        return 0.0, False
-    return max(0.0, min(1.0, raw_score / 100.0)), raw_score == 100
+    """Return a binary reward and success flag for a full score on the final step."""
+    won = bool(episode_ended and raw_score == 100)
+    return float(won), won
 
 
 class SciWorldWorker:
@@ -124,29 +116,45 @@ class SciWorldMultiProcessEnv:
         self.group_n = group_n
         self.env_num = env_num
         self.num_processes = env_num * group_n
+        self.is_train = is_train
+        self._batch_size = self.num_processes
         if not is_train: assert group_n == 1
 
         self._rng = np.random.RandomState(seed)
         # env_kwargs is shared by the train and validation envs, so it must not be modified here.
         worker_kwargs = dict(env_kwargs)
         self.variations = worker_kwargs.pop('variations')['train' if is_train else 'test']
+        settings = worker_kwargs.pop("sciworld", {})
+        self.evaluation = None if is_train else SciWorldEvaluation(
+            settings.get("split", "L0"), settings.get("eval_per_task", 4), settings.get("eval_seed", 0)
+        )
 
         env_worker = ray.remote(**resources_per_worker)(SciWorldWorker)
         self._workers = [env_worker.remote(worker_kwargs) for _ in range(self.num_processes)]
         self._closed = False
 
     def step(self, actions: list[str]):
-        if len(actions) != self.num_processes:
-            raise ValueError(f'Expected {self.num_processes} actions, got {len(actions)}')
+        if len(actions) != self._batch_size:
+            raise ValueError(f'Expected {self._batch_size} actions, got {len(actions)}')
         results = ray.get([worker.step.remote(action) for worker, action in zip(self._workers, actions)])
         obs, rewards, dones, infos = map(list, zip(*results))
         return obs, rewards, dones, infos
 
-    def reset(self):
-        # One task variation per group; every member starts from the same initial state.
-        idx = self._rng.choice(len(self.variations), size=self.env_num, replace=False)
-        idx = np.repeat(idx, self.group_n)
-        results = ray.get([worker.reset.remote(*self.variations[i]) for worker, i in zip(self._workers, idx)])
+    def reset(self, variations=None):
+        if self.is_train:
+            if variations is not None:
+                raise ValueError("Training variations are sampled at reset")
+            # One task variation per group; every member starts from the same initial state.
+            idx = self._rng.choice(len(self.variations), size=self.env_num, replace=False)
+            variations = [self.variations[i] for i in np.repeat(idx, self.group_n)]
+        elif variations is None:
+            # Even a direct reset uses the fixed development set. Only the final
+            # test pass supplies IDs from the held-out test set.
+            variations = self.evaluation.episodes["val"][:self.env_num]
+        elif not 0 < len(variations) <= self.num_processes:
+            raise ValueError("Explicit variations require a validation batch that fits the worker pool")
+        self._batch_size = len(variations)
+        results = ray.get([worker.reset.remote(*pair) for worker, pair in zip(self._workers, variations)])
         obs, infos = map(list, zip(*results))
         return obs, infos
 

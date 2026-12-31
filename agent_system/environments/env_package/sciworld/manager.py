@@ -35,9 +35,10 @@ class SciWorldEnvironmentManager(EnvironmentManagerBase):
     def __init__(self, envs, projection_f, config):
         self.memory = SimpleMemory()
         super().__init__(envs, projection_f, config)
+        self.evaluation = envs.evaluation
 
     def reset(self, kwargs):
-        text_obs, infos = self.envs.reset()
+        text_obs, infos = self.envs.reset(kwargs if self.evaluation is not None else None)
         # "Your task is to boil water. ..." -> "boil water. ...", the template adds the prefix
         self.tasks = [
             " ".join(info['task_description'].split()).removeprefix("Your task is to ").rstrip(".") for info in infos

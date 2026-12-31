@@ -20,7 +20,7 @@ ROOT = Path(__file__).resolve().parents[1]
 ])
 def test_launch_profile(environment, model, mini_batch, max_steps):
     env = dict(os.environ, DRY_RUN='1', MODEL_PATH=model, LOGGER='console', RELACE_GAMMA='0.6')
-    for name in ['PPO_MINI_BATCH_SIZE', 'PROJECT_DIR', 'RELACE_DYNAMIC_SAMPLING', 'ADV_ESTIMATOR']:
+    for name in ['PPO_MINI_BATCH_SIZE', 'PROJECT_DIR', 'RELACE_DYNAMIC_SAMPLING', 'ADV_ESTIMATOR', 'VAL_BATCH_SIZE']:
         env.pop(name, None)
     command = subprocess.check_output(['bash', str(ROOT / f'examples/relace_trainer/run_{environment}.sh'),
                                        'vllm', 'trainer.total_training_steps=7'], env=env, text=True)
@@ -32,6 +32,14 @@ def test_launch_profile(environment, model, mini_batch, max_steps):
     assert f'algorithm.relace.hindsight_template={environment}' in args
     assert f'actor_rollout_ref.actor.ppo_mini_batch_size={mini_batch}' in args
     assert f'env.max_steps={max_steps}' in args
+    assert 'trainer.test_freq=5' in args and 'trainer.val_before_train=True' in args
+    if environment == 'sciworld':
+        assert 'data.val_batch_size=116' in args
+        assert 'actor_rollout_ref.rollout.val_kwargs.do_sample=False' in args
+        assert 'actor_rollout_ref.rollout.val_kwargs.temperature=0' in args
+    else:
+        assert 'data.val_batch_size=128' in args
+        assert 'actor_rollout_ref.rollout.val_kwargs.do_sample=True' in args
     assert args[-1] == 'trainer.total_training_steps=7'
     assert Path(args[1]).is_file()
 

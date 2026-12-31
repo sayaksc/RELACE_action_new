@@ -2,6 +2,8 @@
 
 The simulator is scripted except in the last tests, which need `pip install scienceworld` and Java.
 """
+from collections import Counter
+import json
 import os
 import shutil
 import sys
@@ -17,6 +19,7 @@ pytest.importorskip("ray")
 from agent_system.environments import env_manager
 from agent_system.environments.env_package.sciworld import (
     SciWorldEnvironmentManager, envs as sciworld_envs, load_variations, sciworld_projection)
+from agent_system.environments.env_package.sciworld.evaluation import SciWorldEvaluation
 from agent_system.multi_turn_rollout import TrajectoryCollector
 from verl import DataProto
 
@@ -183,15 +186,66 @@ def test_train_and_validation_use_different_variations(fake, split):
     assert {tuple(v) for v in val.envs.variations} == pools["test"]
 
 
+@pytest.mark.parametrize("split", ["L0", "L1", "L2"])
+def test_fixed_evaluation_split_and_coverage(split, tmp_path):
+    plan = SciWorldEvaluation(split, 4, 0)
+    dev, test = plan.episodes["val"], plan.episodes["test"]
+    train = set(map(tuple, load_variations(split)["train"]))
+    assert not train.intersection(dev) and not train.intersection(test)
+    assert not set(dev).intersection(test)
+    assert set(dev) <= set(map(tuple, load_variations("L0")["test"]))
+    assert set(test) <= set(map(tuple, load_variations("L2" if split == "L2" else "L1")["test"]))
+    assert Counter(t for t, _ in dev) == {t: 4 for t, _ in train}
+    assert set(Counter(t for t, _ in test).values()) == {4}
+    if split == "L2":
+        assert len(dev) == 76 and len(set(test)) == 40
+        assert not {t for t, _ in dev}.intersection(t for t, _ in test)
+    else:
+        assert len(dev) == 116 and len(set(dev)) == 113
+        assert len(test) == len(set(test)) == 116
+        assert {t for t, _ in dev} == {t for t, _ in test}
+    plan.save(tmp_path)
+    saved = json.loads((tmp_path / "sciworld_eval.json").read_text())
+    assert {k: list(map(tuple, v)) for k, v in saved.items()} == plan.episodes
+
+
+def test_training_seed_does_not_change_evaluation(fake):
+    cfg = config(val=116)
+    train, val = env_manager.make_envs(cfg)
+    before = val.evaluation.episodes
+    cfg.env.seed = 42
+    other_train, other_val = env_manager.make_envs(cfg)
+    assert before == other_val.evaluation.episodes
+    assert before != SciWorldEvaluation("L0", 4, 1).episodes
+    assert train.reset(None)[0]["task"] != other_train.reset(None)[0]["task"]
+    for manager in (val, other_val, val):
+        _, infos = manager.reset(None)
+        assert [(info["task_num"], info["variation"]) for info in infos] == before["val"]
+
+
+@pytest.mark.parametrize("split", ["L0", "L1", "L2"])
+def test_direct_validation_reset_uses_only_fixed_dev_ids(fake, split):
+    cfg = config(val=116, split=split)
+    cfg.env.sciworld.eval_seed = 42
+    _, val = env_manager.make_envs(cfg)
+    plan = SciWorldEvaluation(split, 4, 42)
+    for _ in range(2):
+        _, infos = val.envs.reset()
+        pairs = [(info["task_num"], info["variation"]) for info in infos]
+        assert pairs == plan.episodes["val"]
+        assert not set(pairs).intersection(plan.episodes["test"])
+
+
 # ---------------------------------------------------------------- rewards and success
 
 @pytest.mark.parametrize("script,rewards,won,final_raw,evaluation,simulator_done", [
     ([10, 40, (100, True)], [0, 0, 1.0], True, 100, 100, True),
-    ([10, 75], [0, 0, 0, .75], False, 75, 75, False),
-    ([20], [0, 0, 0, .2], False, 20, 20, False),
+    ([10, 75], [0, 0, 0, 0], False, 75, 75, False),
+    ([20], [0, 0, 0, 0], False, 20, 20, False),
     ([0], [0, 0, 0, 0], False, 0, 0, False),
     ([10, 40, (-100, True)], [0, 0, 0], False, -100, 40, True),
-    ([(75, True)], [.75], False, 75, 75, True),
+    ([(75, True)], [0], False, 75, 75, True),
+    ([100, (99, True)], [0, 0], False, 99, 99, True),
     ([10, 40, 70, 100], [0, 0, 0, 1.0], True, 100, 100, False),
 ])
 def test_terminal_reward_and_strict_success(fake, script, rewards, won, final_raw, evaluation, simulator_done):
@@ -218,6 +272,7 @@ def test_finished_worker_is_not_stepped_and_missing_score_is_an_error(fake):
 # ---------------------------------------------------------------- rollout loop
 
 class Tokenizer:
+    eos_token_id = 2
     pad_token_id = 0
     responses = [GOOD.format("go 0")]
 
@@ -226,6 +281,9 @@ class Tokenizer:
 
     def encode(self, prompt, **kwargs):
         return [1]
+
+    def decode(self, tokens, **kwargs):
+        return ""
 
     def __call__(self, prompt, **kwargs):
         return {"input_ids": torch.tensor([[1]]), "attention_mask": torch.tensor([[1]])}
@@ -241,6 +299,55 @@ class Actor:
         responses = torch.ones(len(inputs), 1, dtype=torch.long)
         return DataProto.from_dict(tensors={
             "input_ids": torch.cat([inputs.batch["input_ids"], responses], dim=1), "responses": responses})
+
+
+def test_trainer_uses_same_dev_episodes_and_separate_test_with_small_worker_pool(fake, monkeypatch):
+    from verl.trainer.ppo.ray_trainer import RayPPOTrainer
+
+    n = 32
+    cfg = config(val=n, max_steps=2)
+    cfg.trainer = {"log_val_generations": 0}
+    cfg.reward_model = {"enable": False}
+    cfg.actor_rollout_ref = {"rollout": {"val_kwargs": {"n": 1, "do_sample": False}}}
+    trainer = RayPPOTrainer.__new__(RayPPOTrainer)
+    trainer.config = cfg
+    _, trainer.val_envs = env_manager.make_envs(cfg)
+    trainer.tokenizer = Tokenizer()
+    trainer.traj_collector = TrajectoryCollector(cfg, trainer.tokenizer)
+    trainer.actor_rollout_wg = Actor()
+    trainer.actor_rollout_wg.world_size = 8
+    trainer.val_dataloader = [{
+        **{k: torch.ones(n, 1, dtype=torch.long) for k in ("input_ids", "attention_mask", "position_ids")},
+        **{k: np.array(["text"] * n, dtype=object) for k in ("data_source", "raw_prompt_ids", "raw_prompt")},
+    }]
+
+    def episode_reward(batch, **kw):
+        returns = batch.non_tensor_batch["episode_rewards"].astype(np.float32)
+        return {"reward_tensor": torch.from_numpy(returns).unsqueeze(1)}
+
+    trainer.val_reward_fn = episode_reward
+    loaded = []
+    load = fake.load
+
+    def record(self, task, variation, simplifications):
+        load(self, task, variation, simplifications)
+        loaded.append((int(task.split("-")[1]), variation))
+        # The successful task takes twice as long. It should have equal weight.
+        self.script = [0, (100, True)] if task == "task-28" else [(25, True)]
+
+    monkeypatch.setattr(fake, "load", record)
+    for stage in ("val", "val", "test"):
+        loaded.clear()
+        metrics = trainer._validate(final_test=stage == "test")
+        assert loaded == trainer.val_envs.evaluation.episodes[stage]
+        assert all(key.startswith(stage + "/") for key in metrics)
+        assert metrics[f"{stage}/sciworld_episodes"] == 116
+        assert metrics[f"{stage}/sciworld_unique_variations"] == (113 if stage == "val" else 116)
+        assert metrics[f"{stage}/success_rate"] == pytest.approx(1 / 29)
+        assert metrics[f"{stage}/text/test_score"] == pytest.approx(1 / 29)
+        assert metrics[f"{stage}/sciworld_macro_success_rate"] == pytest.approx(1 / 29)
+        assert metrics[f"{stage}/sciworld_macro_score"] == pytest.approx((100 + 28 * 25) / 29)
+        assert metrics[f"{stage}/sciworld/task_28/score"] == 100
 
 
 def collect(scripts, estimator="gigpo", max_steps=3, responses=None):
@@ -266,9 +373,9 @@ def test_rollout_rewards_success_and_alignment(fake):
     by_traj = {key: [rows[key][rows["traj_uid"] == uid].tolist() for uid in uids]
                for key in ("rewards", "episode_rewards", "episode_success", "t", "next_obs", "final_obs", "anchor_obs")}
     # Padded transitions of finished trajectories are dropped; the reward is on the last active step only.
-    assert by_traj["rewards"] == [[1.0], [0, 0, .75], [0, 0], [0, 0, 0]]
+    assert by_traj["rewards"] == [[1.0], [0, 0, 0], [0, 0], [0, 0, 0]]
     assert by_traj["t"] == [[1], [1, 2, 3], [1, 2], [1, 2, 3]]
-    assert [r[0] for r in by_traj["episode_rewards"]] == [1.0, .75, 0, 0]
+    assert by_traj["episode_rewards"] == by_traj["episode_success"]
     assert [s[0] for s in by_traj["episode_success"]] == [1, 0, 0, 0]
     # Only a full score marks the success state that graph estimators use as their target.
     assert [obs[-1] == "success" for obs in by_traj["next_obs"]] == [True, False, False, False]
@@ -279,7 +386,7 @@ def test_rollout_rewards_success_and_alignment(fake):
     assert metrics == pytest.approx({
         "success_rate": .25, "sciworld_legacy_success_rate": .25,
         "sciworld_eval_score (not success_rate)": (100 + 75 + 10 + 0) / 4,
-        "sciworld_task_reward (not success_rate)": 1.75 / 4,
+        "sciworld_task_reward (not success_rate)": .25,
         "sciworld_episode_length (not success_rate)": 9 / 4,
     })
 
@@ -310,10 +417,27 @@ def test_real_simulator_episode_and_shutdown():
     worker.step("look around")
     # Free actions use no simulator moves, so only the policy step limit ends this episode.
     _, reward, done, info = worker.step("look around")
-    assert done and info["truncated"] and not info["won"] and reward == max(0, info["raw_score"]) / 100
+    assert done and info["truncated"] and not info["won"] and reward == 0.0
     java = worker.env._gateway.java_process
     worker.close()
     assert java.wait(timeout=20) is not None
+
+
+@needs_simulator
+def test_real_simulator_wait_timeout_gives_no_partial_reward():
+    pytest.importorskip("scienceworld")
+    worker = sciworld_envs.SciWorldWorker({"max_steps": 30, "simplifications_preset": "easy"})
+    try:
+        worker.reset(21, 157)  # Measure the melting point of an unknown substance.
+        commands = ["teleport to kitchen", "focus on thermometer", "focus on solid unknown substance Q",
+                    "wait", "wait", "wait"]
+        results = [worker.step(command) for command in commands]
+        _, _, done, info = results[-1]
+        assert done and info["simulator_done"] and not info["won"]
+        assert 0 < info["raw_score"] == info["eval_score"] < 100
+        assert all(reward == 0.0 and step_info["task_reward"] == 0.0 for _, reward, _, step_info in results)
+    finally:
+        worker.close()
 
 
 @needs_simulator
