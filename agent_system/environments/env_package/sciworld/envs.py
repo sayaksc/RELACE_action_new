@@ -13,8 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Adapted from BEACON (https://github.com/ZJU-REAL/BEACON, commit c88af45, Apache-2.0). Rewards, success and
-# termination are defined differently here, see README.md in this directory.
+# Adapted from BEACON (https://github.com/ZJU-REAL/BEACON, commit c88af45, Apache-2.0).
+# See README.md for reward modes and the separate strict success metric.
 
 import os
 
@@ -25,16 +25,13 @@ from .evaluation import SciWorldEvaluation
 from .evaluation import load_variations as load_variations  # Retain the original public import path.
 
 
-def terminal_outcome(raw_score, episode_ended: bool):
-    """Return a binary reward and success flag for a full score on the final step."""
-    won = bool(episode_ended and raw_score == 100)
-    return float(won), won
-
-
 class SciWorldWorker:
     """Ray remote actor hosting one ScienceWorld simulator (one JVM)."""
 
     def __init__(self, env_kwargs):
+        self.reward_mode = env_kwargs.get("reward_mode", "beacon")
+        if self.reward_mode not in ("beacon", "strict_milestones", "binary"):
+            raise ValueError(f"Unknown env.sciworld.reward_mode: {self.reward_mode}")
         java_home = os.environ.get('JAVA_HOME')
         if java_home:  # py4j starts `java` from PATH
             os.environ['PATH'] = os.path.join(java_home, 'bin') + os.pathsep + os.environ.get('PATH', '')
@@ -50,15 +47,23 @@ class SciWorldWorker:
         raw_score = raw_info['score']  # a missing score is an error, never a silent zero
         if raw_score >= 0:
             self.eval_score = raw_score
-        reward, won = terminal_outcome(raw_score, ended)
+        won = bool(ended and raw_score == 100)
+        legacy_won = bool(simulator_done and raw_score > 0)
+        progress = bool(self.steps and raw_score > self.prev_score)
+        if self.reward_mode == "binary":
+            reward = float(won)
+        else:
+            # BEACON pays both bonuses on a score-increasing final action.
+            bonus = legacy_won if self.reward_mode == "beacon" else won
+            reward = float(progress) + 10.0 * float(bonus)
         return {
             'raw_score': raw_score,
             'eval_score': self.eval_score,  # most recent nonnegative score, for evaluation only
             'native_reward': raw_info['reward'],  # score delta, diagnostics only
             'task_reward': reward,
+            'subgoal_completed': progress,
             'won': won,
-            # BEACON's looser criterion, only logged for comparison with its published numbers.
-            'legacy_won': simulator_done and raw_score > 0,
+            'legacy_won': legacy_won,
             'simulator_done': simulator_done,
             'truncated': ended and not simulator_done,
             'task_num': self.task_num,
@@ -79,6 +84,8 @@ class SciWorldWorker:
         self.steps, self.eval_score, self.final = 0, None, None
         self.env.load(self.task_names[self.task_num], self.variation, self.simplifications)
         obs, raw_info = self.env.reset()
+        # The released BEACON wrapper compares the first action against zero.
+        self.prev_score = 0 if self.reward_mode == "beacon" else raw_info["score"]
         info = self._info(raw_info, ended=False, simulator_done=False)
         info['task_description'] = self.env.get_task_description()
         return obs, info
@@ -88,7 +95,7 @@ class SciWorldWorker:
         if self.final is not None:
             # The rollout loop keeps stepping finished slots: repeat the final state without any reward.
             obs, info = self.final
-            return obs, 0.0, True, dict(info)
+            return obs, 0.0, True, dict(info, task_reward=0.0, subgoal_completed=False)
 
         obs, _, simulator_done, raw_info = self.env.step(action)
         # Policy steps, not simulator moves: look/inventory/unknown commands take 0 moves and `wait1` takes 2, so
@@ -96,6 +103,7 @@ class SciWorldWorker:
         self.steps += 1
         ended = bool(simulator_done) or self.steps >= self.max_steps
         info = self._info(raw_info, ended, bool(simulator_done))
+        self.prev_score = info["raw_score"]
         if ended:
             self.final = (obs, info)
         return obs, info['task_reward'], ended, dict(info)
@@ -125,6 +133,7 @@ class SciWorldMultiProcessEnv:
         worker_kwargs = dict(env_kwargs)
         self.variations = worker_kwargs.pop('variations')['train' if is_train else 'test']
         settings = worker_kwargs.pop("sciworld", {})
+        worker_kwargs["reward_mode"] = settings.get("reward_mode", "beacon")
         self.evaluation = None if is_train else SciWorldEvaluation(
             settings.get("split", "L0"), settings.get("eval_per_task", 4), settings.get("eval_seed", 0)
         )

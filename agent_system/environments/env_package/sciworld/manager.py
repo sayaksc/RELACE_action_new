@@ -121,13 +121,14 @@ class SciWorldEnvironmentManager(EnvironmentManagerBase):
         return postprocess_text_obs
 
     def _process_batch(self, batch_idx, total_batch_list, total_infos, success):
-        # One value per trajectory, read from its last active step.
+        # Count each episode once, including progress before a failure or timeout.
         for i in reversed(range(len(total_batch_list[batch_idx]))):
             if total_batch_list[batch_idx][i]['active_masks']:
                 info = total_infos[batch_idx][i]
                 success['success_rate'].append(float(info['won']))
                 success['sciworld_legacy_success_rate'].append(float(info['legacy_won']))
                 success['sciworld_eval_score (not success_rate)'].append(float(info['eval_score']))
-                success['sciworld_task_reward (not success_rate)'].append(info['task_reward'])
+                episode_return = sum(step['task_reward'] for step in total_infos[batch_idx][:i + 1])
+                success['sciworld_task_reward (not success_rate)'].append(episode_return)
                 success['sciworld_episode_length (not success_rate)'].append(float(i + 1))
                 return

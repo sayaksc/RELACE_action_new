@@ -109,19 +109,18 @@ def grpo_macro_advantage(
     id2score = defaultdict(list)
     id2mean = {}
     id2std = {}
-    seen_pairs = set()
     pair2score = {}
 
     with torch.no_grad():
         bsz = scores.shape[0]
         for i in range(bsz):
             pair = (index[i], traj_index[i])
-            if pair in seen_pairs:
+            if pair in pair2score:
                 continue
-            pair2score[pair] = scores[i]
             id2score[index[i]].append(scores[i])
             if not compute_mean_std_cross_steps:
-                seen_pairs.add(pair)
+                # Keep the original total when the first row is normalized in place.
+                pair2score[pair] = scores[i].clone()
 
         for idx, values in id2score.items():
             if len(values) == 1:
@@ -293,6 +292,7 @@ def compute_relace_advantage(
     similarity_thresh: float = 0.95,
     no_harm: bool = True,
     legacy_ratio: bool = False,
+    step_returns: np.ndarray | torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, dict[str, float]]:
     """
     Compute RELACE token-level advantages.
@@ -300,6 +300,8 @@ def compute_relace_advantage(
     Args follow the GiGPO row protocol. `timestep` is one-based (`t=1..T`).
     The two likelihood inputs accept either sampled-token log probabilities
     aligned to `response_mask` or one already sharpened probability per row.
+    `step_returns` supplies discounted reward-to-go for environments with intermediate
+    rewards. The macro advantage always uses the undiscounted episode total.
     `legacy_ratio` adds epsilon to the action likelihood as in the original RELACE release.
     """
     if mode == "mean_std_norm":
@@ -383,9 +385,15 @@ def compute_relace_advantage(
         compute_mean_std_cross_steps=(not remove_std),
     )
 
-    exponents = torch.as_tensor(lengths_np - timesteps, device=returns.device, dtype=returns.dtype)
-    discounts = torch.pow(returns.new_tensor(gamma), exponents)
-    q_values = rho * discounts * returns
+    if step_returns is None:
+        # Terminal-only environments can reconstruct G_t from the episode total.
+        exponents = torch.as_tensor(lengths_np - timesteps, device=returns.device, dtype=returns.dtype)
+        reward_to_go = torch.pow(returns.new_tensor(gamma), exponents) * returns
+    else:
+        reward_to_go = _as_row_tensor(step_returns, token_level_rewards)
+        if reward_to_go.shape[0] != bsz:
+            raise ValueError("step_returns must have one value per batch row")
+    q_values = rho * reward_to_go
 
     if smooth:
         q_values = _smooth_q_values(q_values, traj_index=traj_index, timesteps=timesteps, alpha=alpha)

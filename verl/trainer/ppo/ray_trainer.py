@@ -394,6 +394,11 @@ def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_re
                 raise KeyError("RELACE requires batch['hindsight_log_probs'] from the hindsight teacher-forced pass.")
             original = data.batch['old_log_probs']
             hindsight = data.batch['hindsight_log_probs']
+        relace_gamma = kwargs.get('relace_gamma', gamma)
+        step_returns = None
+        if kwargs.get("env_name", "").lower() == "sciworld":
+            # Use the actual step rewards, not the episode total repeated on every row.
+            step_returns = core_gigpo.compute_step_discounted_returns(data, relace_gamma)
         advantages, returns, relace_metrics = core_relace.compute_relace_advantage(
             token_level_rewards=data.batch['token_level_rewards'],
             response_mask=data.batch['response_mask'],
@@ -405,6 +410,7 @@ def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_re
             timestep=data.non_tensor_batch.get('t', None),
             episode_lengths=data.non_tensor_batch.get('episode_lengths', None),
             episode_returns=data.non_tensor_batch.get('episode_rewards', None),
+            step_returns=step_returns,
             success_mask=data.non_tensor_batch.get('episode_success', None),
             mode=gigpo_mode,
             enable_similarity=kwargs.get('gigpo_enable_similarity', False),
@@ -414,7 +420,7 @@ def compute_advantage(data: DataProto, adv_estimator, gamma=1.0, lam=1.0, num_re
             clip_min=kwargs.get('relace_clip_min', 0.8),
             clip_max=kwargs.get('relace_clip_max', 1.2),
             omega=kwargs.get('relace_omega', step_advantage_w),
-            gamma=kwargs.get('relace_gamma', gamma),
+            gamma=relace_gamma,
             smooth=kwargs.get('relace_smooth', False),
             alpha=kwargs.get('relace_alpha', 1.0),
             no_harm=kwargs.get('relace_no_harm', True),
@@ -1616,6 +1622,7 @@ class RayPPOTrainer:
                         batch = compute_advantage(
                             batch,
                             adv_estimator=self.config.algorithm.adv_estimator,
+                            env_name=self.config.env.env_name,
                             gamma=self.config.algorithm.gamma,
                             lam=self.config.algorithm.lam,
                             num_repeat=self.config.actor_rollout_ref.rollout.n,

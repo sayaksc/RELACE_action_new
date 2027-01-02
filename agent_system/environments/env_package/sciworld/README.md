@@ -1,9 +1,8 @@
 # ScienceWorld
 
 Text-based science tasks from [ScienceWorld](https://github.com/allenai/ScienceWorld), selected with `env.env_name=sciworld`.
-The prompt, the worker layout and the variation splits are adapted from
-[BEACON](https://github.com/ZJU-REAL/BEACON) (commit `c88af45`, Apache-2.0). BEACON's milestone rewards and its credit
-assignment are not included.
+The prompt, worker layout, variation splits and default environment rewards are adapted from
+[BEACON](https://github.com/ZJU-REAL/BEACON) (commit `c88af45`, Apache-2.0). RELACE uses its own credit assignment.
 
 ## Installation
 
@@ -29,6 +28,7 @@ the same 116 episodes in batches of 32, 32, 32 and 20 and serve both validation 
 | `env.sciworld.split` | `L0` | See below |
 | `env.sciworld.eval_per_task` | 4 | Episodes per task type for validation and testing |
 | `env.sciworld.eval_seed` | 0 | Fixes the evaluation IDs independently of the training seed |
+| `env.sciworld.reward_mode` | `beacon` | Also supports `strict_milestones` and `binary` |
 | `env.sciworld.simplifications_preset` | `easy` | Teleporting, open doors, self-watering pots, no electrical actions |
 
 ## Fixed evaluation
@@ -39,7 +39,8 @@ bash examples/relace_trainer/run_sciworld.sh trainer.total_training_steps=180
 
 The launcher evaluates greedily before training, every five training steps and at the last step.
 The last step also runs the held-out test once. For 180 steps this gives 37 validation passes and one test pass.
-Training still samples 16 variations at random per iteration with 8 rollouts each.
+Training samples 16 variations at random per iteration with 8 rollouts each. Dynamic sampling is off by default.
+Use `episode/success_rate` for every training update and `val/success_rate` for the fixed validation curve.
 
 | Split | Training pool | Validation every 5 steps | Final test |
 |---|---|---|---|
@@ -56,22 +57,37 @@ The trainer reports metrics under `val/` and `test/`. Use `sciworld_macro_succes
 `sciworld_macro_score` for the means across task types, and `sciworld/task_<id>/success_rate` and
 `sciworld/task_<id>/score` for each task. The counts `sciworld_episodes` and `sciworld_unique_variations`
 include only simulator episodes, excluding any padding for parallel generation.
-The `text/test_score` metric under both prefixes averages the binary terminal reward once per episode, so it equals the success rate.
+The `text/test_score` metric under both prefixes averages the sum of environment rewards once per episode.
+It can exceed 1. Use `success_rate` for the fraction solved.
 An episode that takes 30 actions has the same weight as one that takes a single action.
 
 ## Rewards and success
 
 An episode ends when the simulator finishes it or after `env.max_steps` policy steps.
-The environment gives **1** on the final step if `raw_score == 100` and **0** otherwise.
-All intermediate steps, failures and partial-score timeouts earn zero. This applies to training, validation and testing.
+Strict success, the no-harm mask and the graph success marker require a final raw score of 100 in every mode.
+Select a mode with a Hydra override such as `env.sciworld.reward_mode=strict_milestones`.
 
-Raw scores remain available for monitoring progress. The legacy metric follows BEACON's
-[positive-score criterion](https://github.com/ZJU-REAL/BEACON/issues/8) for comparison only.
+| Mode | Progress per action | Completion bonus |
+|---|---|---|
+| `beacon` | +1 whenever the score increases, using zero as the first baseline | +10 if the simulator reports done with a positive score |
+| `strict_milestones` | +1 whenever the score increases, using the reset score as the first baseline | +10 for strict success |
+| `binary` | 0 | +1 for strict success |
+
+Progress and completion can both pay on the same step. A score increase from 5 to 72 earns the same
+progress reward as one from 5 to 6. Earlier rewards survive a later failure. Reset and padding earn zero.
+The [BEACON rule](https://github.com/ZJU-REAL/BEACON/blob/main/agent_system/environments/env_package/sciworld/envs.py#L72-L100)
+can give +10 for a simulator timeout after repeated `wait` actions, even with a partial score.
+Reaching the policy limit alone does not trigger that bonus.
+
+RELACE uses the undiscounted episode total for its macro advantage. For local credit it works backward
+within each trajectory, starting from `G_{T+1} = 0`, with `G_t = r_t + gamma * G_{t+1}`.
+It computes `Q_t = rho_t * G_t` before state grouping. For example, rewards `[1, 0, 11]` at gamma 0.95
+give `G = [10.9275, 10.45, 11]`. The ScienceWorld launcher defaults to gamma 0.95 and smoothing off.
 
 | Metric | Meaning |
 |---|---|
 | `success_rate` | Strict success, used by the success masks |
-| `sciworld_task_reward (not success_rate)` | Mean binary reward, equal to the success rate. The metric name is retained for existing dashboards. |
+| `sciworld_task_reward (not success_rate)` | Mean undiscounted episode return |
 | `sciworld_eval_score (not success_rate)` | Mean of the last nonnegative raw score, 0-100 |
 | `sciworld_episode_length (not success_rate)` | Mean number of policy steps |
 | `sciworld_legacy_success_rate` | BEACON's criterion (finished by the simulator with a positive score), for comparison only |

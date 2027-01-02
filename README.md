@@ -106,7 +106,9 @@ conda install -c conda-forge openjdk=11 -y
 ```
 
 Each environment runs its own JVM. The default profile needs about 100 GB of RAM for them.
-ScienceWorld gives a reward of 1 only for a final score of 100. All other steps earn 0.
+ScienceWorld uses BEACON's score-increase and positive-terminal bonuses by default. Strict success still requires
+a final score of 100. Set `env.sciworld.reward_mode=strict_milestones` to reserve the completion bonus for
+full solves, or `env.sciworld.reward_mode=binary` to reproduce the earlier binary reward.
 ScienceWorld validates on four fixed episodes per task before training and every five steps, then runs
 a separate held-out test at the final step. The [ScienceWorld notes](agent_system/environments/env_package/sciworld/README.md)
 describe the 113 distinct validation examples, 116 distinct test examples and how to reduce worker memory.
@@ -164,7 +166,7 @@ RELACE_DYNAMIC_SAMPLING=True bash examples/relace_trainer/run_webshop.sh
 RELACE_DYNAMIC_SAMPLING=True RELACE_MAX_NUM_GEN_BATCHES=4 bash examples/relace_trainer/run_alfworld.sh
 ```
 
-The [sampler](agent_system/dynamic_sampling.py) compares total environment rewards within each task before RELACE scores the actions. It keeps the entire group if any two returns differ. A win earns 1 in ScienceWorld and 10 in ALFWorld and WebShop. All losses earn 0, so a qualifying group contains both wins and losses. ScienceWorld and [WebShop](agent_system/environments/env_package/webshop/envs.py) report partial scores separately. Two different partial scores both count as losses. Equal returns give no episode-level contrast, though successful trajectories can still carry local credit.
+The [sampler](agent_system/dynamic_sampling.py) compares total environment rewards within each task before RELACE scores the actions. It keeps the entire group if any two returns differ. In ScienceWorld, two incomplete episodes can qualify by earning different milestone rewards. In the binary mode and the ALFWorld and WebShop text environments, a qualifying group contains both wins and losses. Equal returns give no episode-level contrast, though the local advantages can still differ.
 
 Each attempt resets the full batch of environments. By default, it generates 16 groups of 8 trajectories. The sampler accumulates qualifying groups across attempts until it has at least 16. For example, if 10 groups qualify on the first attempt and 9 on the second, all 19 groups train together. If the sampler reaches the attempt limit, it adds the entire final batch, including all-success and all-failure groups. Validation always uses one ordinary pass.
 
@@ -192,11 +194,11 @@ Both estimators share `algorithm.relace` in [ppo_trainer.yaml](verl/trainer/conf
 | Actor learning rate | `1e-6` |
 | Actor KL coefficient | `0.01` |
 | KL shaping of environment reward | Disabled |
-| Discount `algorithm.relace.gamma` | `0.6` |
+| Discount `algorithm.relace.gamma` | `0.95` for ScienceWorld, `0.6` otherwise |
 | Likelihood-score temperature `temp` | `1.0` |
 | Retrospective clipping `clip_min`, `clip_max` | `0.8`, `1.2` |
 | Local-advantage weight `omega` | `1.0` |
-| Temporal smoothing `smooth`, `alpha` | Enabled, `0.5` |
+| Temporal smoothing `smooth`, `alpha` | Disabled for ScienceWorld, enabled with `0.5` otherwise |
 | Success protection `no_harm` | Enabled |
 | State similarity threshold | `0.95` |
 | PPO mini-batch size | 64; 128 for WebShop 7B |

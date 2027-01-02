@@ -103,38 +103,18 @@ def compute_step_discounted_returns(batch: DataProto, gamma: float):
     rewards = batch.non_tensor_batch['rewards'].astype(np.float32)
     traj_uids = batch.non_tensor_batch['traj_uid']
     active_masks = batch.non_tensor_batch['active_masks'].astype(np.float32)
-    returns_by_traj = {}
-    unique_traj_uids = np.unique(traj_uids)
-    for uid in unique_traj_uids:
-        # Get indices for this trajectory
-        traj_indices = np.where(traj_uids == uid)[0]
-        
-        # Extract rewards and masks for this trajectory
-        traj_rewards = rewards[traj_indices]
-        traj_active_masks = active_masks[traj_indices]
-        assert traj_active_masks.all(), "active_masks should be all 1s for the same trajectory"
-        
-        # Calculate returns
-        traj_returns = np.zeros_like(traj_rewards)
-        running_return = 0
-        
-        # Calculate returns from the end to the start
-        for t in reversed(range(len(traj_rewards))):
-            running_return = traj_rewards[t] + gamma * running_return
-            traj_returns[t] = running_return
-        
-        # Store the results
-        returns_by_traj[uid] = traj_returns
-    
-    # Recombine the returns into the original batch order
+    assert active_masks.all(), "discounted returns require active steps only"
+    timesteps = batch.non_tensor_batch.get('t')
     all_returns = np.zeros_like(rewards)
-    for i, uid in enumerate(traj_uids):
-        traj_indices = np.where(traj_uids == uid)[0]
-        idx_in_traj = np.where(traj_indices == i)[0][0]  # Find position of i in its trajectory
-        all_returns[i] = returns_by_traj[uid][idx_in_traj]
-    
-    all_returns = torch.tensor(all_returns, dtype=torch.float32, device=batch.batch['input_ids'].device)
-    return all_returns
+    for uid in np.unique(traj_uids):
+        rows = np.flatnonzero(traj_uids == uid)
+        if timesteps is not None:
+            rows = rows[np.argsort(timesteps[rows])]
+        running_return = 0.0
+        for row in rows[::-1]:
+            running_return = rewards[row] + gamma * running_return
+            all_returns[row] = running_return
+    return torch.as_tensor(all_returns, dtype=torch.float32, device=batch.batch['input_ids'].device)
 
 # ---------------------------------------------------------- #
 # ---------------- Core Functions of GiGPO ----------------- #

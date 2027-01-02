@@ -16,6 +16,8 @@ case "$environment" in
   # Action menus are long (mean 380 commands), so fewer probe prompts fit in one log-prob micro-batch.
   sciworld)
     env_name=sciworld; max_steps=30; gpu_memory=0.6; log_prob_micro_batch=4
+    RELACE_GAMMA=${RELACE_GAMMA:-0.95}
+    RELACE_SMOOTH=${RELACE_SMOOTH:-False}
     val_batch_default=116; val_temperature=0; val_sample=False ;;
   *) echo "Unsupported environment: $environment" >&2; exit 2 ;;
 esac
@@ -34,8 +36,11 @@ GROUP_SIZE=${GROUP_SIZE:-8}
 DATA_DIR=${DATA_DIR:-${PROJECT_DIR}/data/relace}
 # Give dynamic runs a separate checkpoint directory, including when enabled via Hydra.
 dynamic=${RELACE_DYNAMIC_SAMPLING:-False}
+reward_suffix=
+if [[ $environment == sciworld ]]; then reward_suffix=_beacon; fi
 for arg in "$@"; do
   if [[ $arg == algorithm.filter_groups.enable=* ]]; then dynamic=${arg#*=}; fi
+  if [[ $environment == sciworld && $arg == env.sciworld.reward_mode=* ]]; then reward_suffix=_${arg#*=}; fi
 done
 case "$dynamic" in
   1|[Tt][Rr][Uu][Ee]) dynamic=True; sampling_suffix=_dynamic ;;
@@ -43,7 +48,7 @@ case "$dynamic" in
   *) echo 'RELACE_DYNAMIC_SAMPLING must be True or False' >&2; exit 2 ;;
 esac
 ADV_ESTIMATOR=${ADV_ESTIMATOR:-relace}
-EXPERIMENT_NAME=${EXPERIMENT_NAME:-${ADV_ESTIMATOR}_${environment}_${MODEL_PATH##*/}${RELACE_GAMMA:+_gamma${RELACE_GAMMA}}${sampling_suffix}_seed${SEED}}
+EXPERIMENT_NAME=${EXPERIMENT_NAME:-${ADV_ESTIMATOR}_${environment}_${MODEL_PATH##*/}${RELACE_GAMMA:+_gamma${RELACE_GAMMA}}${reward_suffix}${sampling_suffix}_seed${SEED}}
 OUTPUT_DIR=${OUTPUT_DIR:-${PROJECT_DIR}/outputs/${EXPERIMENT_NAME}}
 LOGGER=${LOGGER:-wandb}
 mini_batch=64

@@ -44,6 +44,21 @@ def test_launch_profile(environment, model, mini_batch, max_steps):
     assert Path(args[1]).is_file()
 
 
+@pytest.mark.parametrize('mode', ['beacon', 'strict_milestones', 'binary'])
+def test_scienceworld_launch_defaults_and_reward_names(mode):
+    env = dict(os.environ, DRY_RUN='1')
+    for name in ['RELACE_GAMMA', 'RELACE_SMOOTH', 'RELACE_DYNAMIC_SAMPLING', 'EXPERIMENT_NAME', 'OUTPUT_DIR']:
+        env.pop(name, None)
+    args = ['bash', str(ROOT / 'examples/relace_trainer/run_sciworld.sh')]
+    if mode != 'beacon':
+        args.append(f'env.sciworld.reward_mode={mode}')
+    cmd = shlex.split(subprocess.check_output(args, env=env, text=True))
+    assert 'algorithm.gamma=0.95' in cmd and 'algorithm.relace.gamma=0.95' in cmd
+    assert 'algorithm.relace.smooth=False' in cmd and 'algorithm.filter_groups.enable=False' in cmd
+    assert 'actor_rollout_ref.actor.use_invalid_action_penalty=False' in cmd
+    assert any(f'_{mode}_seed' in arg for arg in cmd if arg.startswith('trainer.experiment_name='))
+
+
 @pytest.mark.parametrize('environment', ['alfworld', 'webshop', 'sciworld'])
 def test_dynamic_sampling_launcher(environment):
     env = dict(os.environ, DRY_RUN='1', LOGGER='console', RELACE_DYNAMIC_SAMPLING='True',

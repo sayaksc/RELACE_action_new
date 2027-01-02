@@ -108,9 +108,10 @@ def config(max_steps=3, groups=2, n=2, estimator="gigpo", split="L0", val=3):
     })
 
 
-def run_worker(script, max_steps=4):
+def run_worker(script, max_steps=4, reward_mode="beacon"):
     FakeScienceWorld.script = script
-    worker = sciworld_envs.SciWorldWorker({"max_steps": max_steps, "simplifications_preset": "easy"})
+    worker = sciworld_envs.SciWorldWorker({"max_steps": max_steps, "simplifications_preset": "easy",
+                                          "reward_mode": reward_mode})
     worker.reset(3, 5)
     return worker, [worker.step("x") for _ in range(max_steps + 2)]
 
@@ -249,7 +250,7 @@ def test_direct_validation_reset_uses_only_fixed_dev_ids(fake, split):
     ([10, 40, 70, 100], [0, 0, 0, 1.0], True, 100, 100, False),
 ])
 def test_terminal_reward_and_strict_success(fake, script, rewards, won, final_raw, evaluation, simulator_done):
-    _, results = run_worker(script)
+    _, results = run_worker(script, reward_mode="binary")
     n = len(rewards)
     assert [reward for _, reward, _, _ in results] == pytest.approx(rewards + [0] * (len(results) - n))
     assert [done for _, _, done, _ in results] == [False] * (n - 1) + [True] * (len(results) - n + 1)
@@ -258,6 +259,41 @@ def test_terminal_reward_and_strict_success(fake, script, rewards, won, final_ra
         assert info["won"] is won
         assert (info["raw_score"], info["eval_score"]) == (final_raw, evaluation)
         assert info["simulator_done"] is simulator_done and info["truncated"] is not simulator_done
+
+
+@pytest.mark.parametrize("script,expected,won", [
+    ([1, 40, 40, (100, True)], [1, 1, 0, 11], True),
+    ([30, 20, 25, (25, True)], [1, 0, 1, 10], False),
+    ([10, (72, True)], [1, 11], False),
+    ([10, (-100, True)], [1, 0], False),
+    ([10, 75], [1, 1, 0, 0], False),  # policy limit only
+    ([(0, True)], [0], False),
+])
+def test_beacon_rewards_and_strict_success(fake, script, expected, won):
+    worker, results = run_worker(script)
+    expected += [0] * (len(results) - len(expected))
+    assert [r for _, r, _, _ in results] == expected
+    assert [info["task_reward"] for *_, info in results] == expected
+    assert [info["subgoal_completed"] for *_, info in results] == [r in (1, 11) for r in expected]
+    assert results[-1][-1]["won"] is won
+    worker.reset(1, 1)
+    assert worker.step("x")[1] == expected[0]
+
+
+@pytest.mark.parametrize("mode,expected", [
+    ("beacon", [1, 11]), ("strict_milestones", [0, 1]), ("binary", [0, 0]),
+])
+def test_initial_positive_score_and_partial_timeout(fake, monkeypatch, mode, expected):
+    monkeypatch.setattr(fake, "reset", lambda self: ("room 0", self._info(8)))
+    fake.script = [8, (72, True)]
+    cfg = config(groups=1, n=1)
+    cfg.env.sciworld.reward_mode = mode
+    train, _ = env_manager.make_envs(cfg)
+    _, infos = train.reset(None)
+    assert infos[0]["task_reward"] == 0 and not infos[0]["subgoal_completed"]
+    steps = [train.step([GOOD.format("look around")]) for _ in expected]
+    assert [step[1].item() for step in steps] == expected
+    assert steps[-1][-1][0]["legacy_won"] and not steps[-1][-1][0]["won"]
 
 
 def test_finished_worker_is_not_stepped_and_missing_score_is_an_error(fake):
@@ -333,7 +369,7 @@ def test_trainer_uses_same_dev_episodes_and_separate_test_with_small_worker_pool
         load(self, task, variation, simplifications)
         loaded.append((int(task.split("-")[1]), variation))
         # The successful task takes twice as long. It should have equal weight.
-        self.script = [0, (100, True)] if task == "task-28" else [(25, True)]
+        self.script = [15, (100, True)] if task == "task-28" else [(25, True)]
 
     monkeypatch.setattr(fake, "load", record)
     for stage in ("val", "val", "test"):
@@ -344,7 +380,9 @@ def test_trainer_uses_same_dev_episodes_and_separate_test_with_small_worker_pool
         assert metrics[f"{stage}/sciworld_episodes"] == 116
         assert metrics[f"{stage}/sciworld_unique_variations"] == (113 if stage == "val" else 116)
         assert metrics[f"{stage}/success_rate"] == pytest.approx(1 / 29)
-        assert metrics[f"{stage}/text/test_score"] == pytest.approx(1 / 29)
+        assert metrics[f"{stage}/sciworld_legacy_success_rate"] == 1
+        assert metrics[f"{stage}/text/test_score"] == pytest.approx((12 + 28 * 11) / 29)
+        assert metrics[f"{stage}/sciworld_task_reward (not success_rate)"] == pytest.approx((12 + 28 * 11) / 29)
         assert metrics[f"{stage}/sciworld_macro_success_rate"] == pytest.approx(1 / 29)
         assert metrics[f"{stage}/sciworld_macro_score"] == pytest.approx((100 + 28 * 25) / 29)
         assert metrics[f"{stage}/sciworld/task_28/score"] == 100
@@ -372,10 +410,10 @@ def test_rollout_rewards_success_and_alignment(fake):
     assert len(set(rows["uid"])) == 1 and len(uids) == 4
     by_traj = {key: [rows[key][rows["traj_uid"] == uid].tolist() for uid in uids]
                for key in ("rewards", "episode_rewards", "episode_success", "t", "next_obs", "final_obs", "anchor_obs")}
-    # Padded transitions of finished trajectories are dropped; the reward is on the last active step only.
-    assert by_traj["rewards"] == [[1.0], [0, 0, 0], [0, 0], [0, 0, 0]]
+    # Progress counts even when a later action fails. Padding never earns a reward.
+    assert by_traj["rewards"] == [[11.0], [1, 1, 0], [1, 0], [0, 0, 0]]
     assert by_traj["t"] == [[1], [1, 2, 3], [1, 2], [1, 2, 3]]
-    assert by_traj["episode_rewards"] == by_traj["episode_success"]
+    assert by_traj["episode_rewards"] == [[11], [2, 2, 2], [1, 1], [0, 0, 0]]
     assert [s[0] for s in by_traj["episode_success"]] == [1, 0, 0, 0]
     # Only a full score marks the success state that graph estimators use as their target.
     assert [obs[-1] == "success" for obs in by_traj["next_obs"]] == [True, False, False, False]
@@ -386,9 +424,34 @@ def test_rollout_rewards_success_and_alignment(fake):
     assert metrics == pytest.approx({
         "success_rate": .25, "sciworld_legacy_success_rate": .25,
         "sciworld_eval_score (not success_rate)": (100 + 75 + 10 + 0) / 4,
-        "sciworld_task_reward (not success_rate)": .25,
+        "sciworld_task_reward (not success_rate)": 14 / 4,
         "sciworld_episode_length (not success_rate)": 9 / 4,
     })
+
+
+@pytest.mark.parametrize("mode", ["mean_norm", "mean_std_norm"])
+def test_relace_weights_discounted_progress_once_per_step(fake, mode):
+    from verl.trainer.ppo.ray_trainer import compute_advantage
+
+    batch = collect([[10, 10, 20], [0, 10, 20]], estimator="relace")
+    # The same total reward gives zero macro advantage. At gamma=.5 the two
+    # sequences of G_t are [1.25, .5, 1] and [.75, 1.5, 1].
+    batch.batch["response_mask"] = torch.ones(6, 1)
+    batch.batch["token_level_rewards"] = torch.full((6, 1), 2.)
+    batch.batch["old_log_probs"] = torch.zeros(6, 1)
+    batch.batch["relace_original_probability"] = torch.full((6,), .5)
+    batch.batch["relace_hindsight_probability"] = torch.tensor([.6, .5, .4, .4, .6, .5])
+    order = torch.tensor([4, 0, 2, 1, 5, 3])
+    batch.reorder(order)
+    compute_advantage(batch, "relace", env_name="sciworld", gamma=.9, relace_gamma=.5,
+                      gigpo_mode=mode, relace_smooth=False, relace_no_harm=True)
+    # Center rho_t * G_t within each pair of matching states.
+    q = torch.tensor([[1.5, .5, .8], [.6, 1.8, 1.]])
+    expected = q - q.mean(0)
+    if mode == "mean_std_norm":
+        expected /= q.std(0) + 1e-6
+    torch.testing.assert_close(batch.batch["advantages"][:, 0], expected.flatten()[order], atol=2e-6, rtol=1e-5)
+    assert batch.meta_info["relace_metrics"]["relace/qh_abs_mean"] == pytest.approx(q.mean().item(), abs=2e-6)
 
 
 def test_other_environments_keep_positive_return_as_success_marker():
@@ -424,9 +487,14 @@ def test_real_simulator_episode_and_shutdown():
 
 
 @needs_simulator
-def test_real_simulator_wait_timeout_gives_no_partial_reward():
+@pytest.mark.parametrize("mode,expected", [
+    ("beacon", [1, 1, 1, 0, 0, 10]),
+    ("strict_milestones", [1, 1, 1, 0, 0, 0]),
+    ("binary", [0, 0, 0, 0, 0, 0]),
+])
+def test_real_simulator_wait_timeout(mode, expected):
     pytest.importorskip("scienceworld")
-    worker = sciworld_envs.SciWorldWorker({"max_steps": 30, "simplifications_preset": "easy"})
+    worker = sciworld_envs.SciWorldWorker({"max_steps": 30, "simplifications_preset": "easy", "reward_mode": mode})
     try:
         worker.reset(21, 157)  # Measure the melting point of an unknown substance.
         commands = ["teleport to kitchen", "focus on thermometer", "focus on solid unknown substance Q",
@@ -435,7 +503,8 @@ def test_real_simulator_wait_timeout_gives_no_partial_reward():
         _, _, done, info = results[-1]
         assert done and info["simulator_done"] and not info["won"]
         assert 0 < info["raw_score"] == info["eval_score"] < 100
-        assert all(reward == 0.0 and step_info["task_reward"] == 0.0 for _, reward, _, step_info in results)
+        assert info["legacy_won"]
+        assert [r for _, r, _, _ in results] == expected
     finally:
         worker.close()
 
@@ -444,7 +513,7 @@ def test_real_simulator_wait_timeout_gives_no_partial_reward():
 def test_real_simulator_scores_a_solved_and_a_failed_task():
     """Replays the simulator's reference solution, which training and evaluation never request."""
     pytest.importorskip("scienceworld")
-    worker = sciworld_envs.SciWorldWorker({"max_steps": 200, "simplifications_preset": "easy"})
+    worker = sciworld_envs.SciWorldWorker({"max_steps": 200, "simplifications_preset": "easy", "reward_mode": "binary"})
     find_non_living_thing = 7
     worker.reset(find_non_living_thing, 0)
     worker.env.load(worker.task_names[find_non_living_thing], 0, "easy", generateGoldPath=True)

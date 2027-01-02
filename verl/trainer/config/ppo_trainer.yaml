@@ -263,7 +263,7 @@ algorithm:
     clip_min: 0.8 # lower bound for self-normalized hindsight ratio rho
     clip_max: 1.2 # upper bound for self-normalized hindsight ratio rho
     omega: ${algorithm.gigpo.step_advantage_w} # macro/micro mixing weight
-    gamma: ${algorithm.gamma} # discount for sparse future return G_t = gamma^(T-t) R
+    gamma: ${algorithm.gamma} # discount for the reward-to-go used by RELACE
     smooth: true # apply optional one-step temporal smoothing to Q^H
     alpha: 0.5 # smoothing coefficient; 1.0 leaves Q^H unchanged
     hindsight_template: "webshop_result" # WebShop final-state injection template
@@ -326,6 +326,7 @@ env:
     use_small: True
     human_goals: False
   sciworld:
+    reward_mode: beacon # beacon, strict_milestones, or binary
     split: L0 # L0/L1 share training tasks. L2 holds out 10 task types for the final test.
     eval_per_task: 4
     eval_seed: 0 # Independent of the training seed
